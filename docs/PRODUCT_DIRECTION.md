@@ -128,6 +128,23 @@ Research reviewed for this direction:
 
 No framework is universally sufficient. ShipCheck's job is to make the chain from hypothesis to evidence to decision auditable, and to connect it to technical readiness.
 
+## Competitive position and implementation stance
+
+Do not position this as a replacement for every code/security/website/business tool. Build an evidence and decision layer that uses specialist engines where they are better than a bespoke implementation.
+
+- Developer wedge: excellent local-first CLI and CI workflow with trustworthy evidence, coverage and actionable findings.
+- Specialist engines: optional, version-pinned adapters for commodity capabilities such as SAST, secrets, dependency intelligence, web performance/accessibility and authorised dynamic testing.
+- Original product layer: evidence provenance, uncertainty, cross-run history, risk prioritisation, business hypotheses, customer experiments and the link between a business promise and delivery capability.
+- Business/GTM workflows remain separate assessment packs, not generic LLM scores and not extensions of a code scanner's scoring model.
+
+AI Shipcheck is a strong implementation reference. Its MIT licence permits reuse subject to preserving required notices. Selective code/rule reuse may be more rational than reimplementing proven checks, but only after exact commit pinning, provenance review and independent fixture validation. Do not copy the full catalogue blindly.
+
+Keep TypeScript initially. A Rust rewrite is not a product strategy; it is an implementation choice that needs benchmark evidence showing material improvements in cold start, memory, binary distribution or deployment. AI Shipcheck already describes a lightweight Node CLI, so language alone is unlikely to differentiate.
+
+A separate product already uses the exact ShipCheck name at https://useshipcheck.dev/ and occupies adjacent software ship-verification territory. Treat name clearance or renaming as a pre-launch decision. No trademark conclusion is made here.
+
+See [Competitive Landscape](COMPETITIVE_LANDSCAPE.md) and [CLI Engine Strategy](CLI_ENGINE_STRATEGY.md) for the comparison, licence cautions, reuse rules and proposed architecture.
+
 ## Product principles
 
 1. Evidence before verdict.
