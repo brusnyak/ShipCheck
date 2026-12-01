@@ -2,6 +2,14 @@
 
 **Purpose:** evidence-led checklist for turning the current repository into a credible, testable portfolio/job-application project. This is not a claim that the service is production-ready.
 
+## Start here
+
+- [Product direction](PRODUCT_DIRECTION.md) — agreed product thesis, audiences, packs, scope and non-goals.
+- [Refactor roadmap](REFACTOR_ROADMAP.md) — phased implementation sequence and exit gates.
+- [Agent rules](../AGENTS.md) — required execution, verification and security discipline.
+
+The immediate assignment is **Phase 0 only** in the roadmap. Do not start a broad refactor or feature build until the baseline inventory and test report are reviewed.
+
 ## Current repository facts (reviewed 2026-12-01)
 
 - Repository: https://github.com/brusnyak/ShipCheck
