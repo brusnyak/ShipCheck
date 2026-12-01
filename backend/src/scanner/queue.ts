@@ -8,6 +8,7 @@ interface QueuedJob {
   shareSlug: string;
   targetUrl: string;
   allowLocalScans?: boolean;
+  maxPages?: number;
 }
 
 class ScanQueueManager {
@@ -102,6 +103,7 @@ class ScanQueueManager {
 
       const result = await runDualModeAudit(job.targetUrl, {
         allowLocalScans: job.allowLocalScans,
+        maxPages: job.maxPages,
         onStep: (step, label, progressPct, scanMode, pagesScanned) => {
           this.publishEvent({
             scanId: job.scanId,

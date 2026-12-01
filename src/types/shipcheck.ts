@@ -10,6 +10,54 @@ export type IssueCategory =
   | 'SECURITY';
 export type IssueSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
 export type LaunchGrade = 'A' | 'B' | 'C' | 'D' | 'F';
+export type PlanTier = 'AUDIT' | 'BASE' | 'PRO';
+export type SubscriptionStatus = 'NONE' | 'ACTIVE' | 'TRIALING' | 'PAST_DUE' | 'CANCELED';
+
+export interface PlanDefinition {
+  tier: PlanTier;
+  name: string;
+  tagline: string;
+  priceMonthlyUsd: number;
+  maxProjects: number;
+  monthlyScans: number;
+  maxPagesPerScan: number;
+  allowPrivateScans: boolean;
+  retentionDays: number;
+  features: string[];
+}
+
+export interface UserAccount {
+  uid: string;
+  email: string;
+  displayName: string;
+  plan: PlanTier;
+  subscriptionStatus: SubscriptionStatus;
+  stripeCustomerId: string | null;
+  stripeSubscriptionId: string | null;
+  currentPeriodEnd: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UsageSnapshot {
+  projectsUsed: number;
+  scansThisMonth: number;
+}
+
+export interface AccountMeResponse {
+  user: UserAccount;
+  plan: PlanDefinition;
+  usage: UsageSnapshot;
+}
+
+export interface BillingPlansResponse {
+  plans: PlanDefinition[];
+  stripeConfigured: boolean;
+  priceIdsConfigured: {
+    BASE: boolean;
+    PRO: boolean;
+  };
+}
 
 export interface ScreenshotEvidence {
   label: string;
@@ -44,6 +92,7 @@ export interface ScanRun {
   id: string;
   shareSlug: string;
   ownerId: string | null;
+  isPublic: boolean;
   targetUrl: string;
   status: ScanStatus;
   triggerType: TriggerType;
@@ -67,6 +116,7 @@ export interface Project {
   name: string;
   targetUrl: string;
   webhookToken: string;
+  minScoreGate?: number;
   createdAt: string;
   updatedAt: string;
   recentScans?: ScanRun[];

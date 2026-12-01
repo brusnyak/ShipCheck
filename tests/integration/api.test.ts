@@ -150,4 +150,120 @@ describe('ShipCheck API integration tests', () => {
     expect(res.text).toContain('.pi/agent');
     expect(res.text).toContain('claude mcp add');
   });
+
+  it('enforces AUDIT vs PRO plan quotas, private scan access control, and signed Stripe webhook upgrades', async () => {
+    const plansRes = await request(server).get('/api/billing/plans');
+    expect(plansRes.status).toBe(200);
+    expect(plansRes.body.plans.map((p: any) => p.tier)).toEqual(['AUDIT', 'BASE', 'PRO']);
+
+    // Free AUDIT user starts with 1 project limit
+    const freeAuth = 'Bearer test-uid:trader_uid|email.trader4u@gmail.com';
+    const meFree = await request(server).get('/api/me').set('Authorization', freeAuth);
+    expect(meFree.status).toBe(200);
+    expect(meFree.body.user.plan).toBe('AUDIT');
+
+    const p1 = await request(server)
+      .post('/api/projects')
+      .set('Authorization', freeAuth)
+      .send({ name: 'Free App 1', targetUrl: `${baseUrl}/api/demo/broken-target` });
+    expect(p1.status).toBe(201);
+
+    const p2 = await request(server)
+      .post('/api/projects')
+      .set('Authorization', freeAuth)
+      .send({ name: 'Free App 2', targetUrl: `${baseUrl}/api/demo/broken-target` });
+    expect(p2.status).toBe(403);
+    expect(p2.body.code).toBe('PROJECT_LIMIT_REACHED');
+
+    // Free user cannot create private reports
+    const privAttempt = await request(server)
+      .post('/api/scans')
+      .set('Authorization', freeAuth)
+      .send({ url: `${baseUrl}/api/demo/broken-target`, isPublic: false });
+    expect(privAttempt.status).toBe(403);
+    expect(privAttempt.body.code).toBe('PRIVATE_SCANS_UPGRADE_REQUIRED');
+
+    // Upgrade via signed Stripe webhook
+    const StripeMod = await import('stripe');
+    const Stripe = StripeMod.default;
+    process.env.STRIPE_SECRET_KEY = 'sk_test_mock_key_for_unit_tests';
+    process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_secret_for_unit_tests';
+    const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+
+    const eventPayload = JSON.stringify({
+      id: 'evt_test_upgrade_001',
+      object: 'event',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_test_001',
+          object: 'checkout.session',
+          client_reference_id: 'trader_uid',
+          customer: 'cus_live_test_001',
+          subscription: null,
+          metadata: {
+            uid: 'trader_uid',
+            targetTier: 'PRO',
+          },
+        },
+      },
+    });
+
+    const badSigRes = await request(server)
+      .post('/api/billing/webhook')
+      .set('Content-Type', 'application/json')
+      .set('stripe-signature', 't=123,v1=invalid')
+      .send(eventPayload);
+    expect(badSigRes.status).toBe(400);
+
+    const validSig = stripe.webhooks.generateTestHeaderString({
+      payload: eventPayload,
+      secret: process.env.STRIPE_WEBHOOK_SECRET,
+    });
+
+    const webhookOk = await request(server)
+      .post('/api/billing/webhook')
+      .set('Content-Type', 'application/json')
+      .set('stripe-signature', validSig)
+      .send(eventPayload);
+    expect(webhookOk.status).toBe(200);
+    expect(webhookOk.body.received).toBe(true);
+
+    // Duplicate event is ignored idempotently
+    const webhookDup = await request(server)
+      .post('/api/billing/webhook')
+      .set('Content-Type', 'application/json')
+      .set('stripe-signature', validSig)
+      .send(eventPayload);
+    expect(webhookDup.status).toBe(200);
+    expect(webhookDup.body.duplicate).toBe(true);
+
+    const mePro = await request(server).get('/api/me').set('Authorization', freeAuth);
+    expect(mePro.status).toBe(200);
+    expect(mePro.body.user.plan).toBe('PRO');
+    expect(mePro.body.user.subscriptionStatus).toBe('ACTIVE');
+
+    // Upgraded PRO user can now create a second project and private scan
+    const p2After = await request(server)
+      .post('/api/projects')
+      .set('Authorization', freeAuth)
+      .send({ name: 'Pro App 2', targetUrl: `${baseUrl}/api/demo/broken-target` });
+    expect(p2After.status).toBe(201);
+
+    const privScan = await request(server)
+      .post('/api/scans')
+      .set('Authorization', freeAuth)
+      .send({ url: `${baseUrl}/api/demo/broken-target`, isPublic: false });
+    expect(privScan.status).toBe(202);
+    expect(privScan.body.isPublic).toBe(false);
+
+    // Unauthenticated caller cannot view private report, owner can
+    const unauthReport = await request(server).get(`/api/scans/${privScan.body.shareSlug}`);
+    expect(unauthReport.status).toBe(403);
+
+    const ownerReport = await request(server)
+      .get(`/api/scans/${privScan.body.shareSlug}`)
+      .set('Authorization', freeAuth);
+    expect(ownerReport.status).toBe(200);
+  });
 });

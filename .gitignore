@@ -7,3 +7,5 @@ coverage/
 .env*
 !.env.example
 .vercel
+backend/data/*.db-wal
+backend/data/*.db-shm

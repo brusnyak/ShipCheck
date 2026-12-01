@@ -40,6 +40,20 @@ export function Footer({ onNavigate }: FooterProps) {
           >
             Agents &amp; MCP
           </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/pricing')}
+            className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            Pricing
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/account')}
+            className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            Account
+          </button>
           <a
             href="https://github.com/brusnyak/shipcheck"
             target="_blank"

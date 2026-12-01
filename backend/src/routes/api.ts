@@ -1,22 +1,26 @@
 import { Router, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { store } from '../db/store.ts';
+import { activeDatabaseEngine, store } from '../db/store.ts';
 import { optionalAuth, requireAuth, type AuthRequest } from '../middleware/auth.ts';
+import { getPlanDefinition } from '../plans.ts';
 import { scanQueue } from '../scanner/queue.ts';
 import { normalizeAndValidateUrl, SsrfGuardError } from '../security/ssrf.ts';
-import { ScanStatus, TriggerType } from '../types.ts';
+import { PlanTier, ScanStatus, TriggerType, type UserRecord } from '../types.ts';
+import { createBillingRouter } from './billing.ts';
 
 const createScanSchema = z.object({
   url: z.string().trim().min(1, 'Target URL is required').max(512),
   projectId: z.string().trim().max(128).optional(),
   isDemo: z.boolean().optional(),
+  isPublic: z.boolean().optional(),
 });
 
 const createProjectSchema = z.object({
   id: z.string().trim().min(1).max(128).optional(),
   name: z.string().trim().min(1, 'Project name is required').max(100),
   targetUrl: z.string().trim().min(1, 'Target URL is required').max(512),
+  minScoreGate: z.number().int().min(0).max(100).optional(),
 });
 
 const syncProjectsSchema = z.object({
@@ -26,12 +30,14 @@ const syncProjectsSchema = z.object({
       name: z.string().trim().min(1).max(100),
       targetUrl: z.string().trim().min(1).max(512),
       webhookToken: z.string().trim().min(16).max(128),
+      minScoreGate: z.number().int().min(0).max(100).optional(),
     })
   ).max(50),
 });
 
 const webhookBodySchema = z.object({
   deployUrl: z.string().trim().max(512).optional(),
+  isPublic: z.boolean().optional(),
 }).optional();
 
 function isDemoFixtureEnabled(): boolean {
@@ -53,6 +59,16 @@ function isLocalDemoFixtureUrl(rawUrl: string, req: Request): boolean {
   }
 }
 
+async function resolveAuthenticatedUserRecord(req: AuthRequest): Promise<UserRecord | null> {
+  if (!req.user) return null;
+  return store.upsertAuthenticatedUser({
+    uid: req.user.uid,
+    email: req.user.email || `${req.user.uid}@shipcheck.local`,
+    displayName: req.user.name,
+    emailVerified: req.user.email_verified,
+  });
+}
+
 export function createApiRouter(): Router {
   const router = Router();
   const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
@@ -66,11 +82,35 @@ export function createApiRouter(): Router {
     message: { error: 'Rate limit exceeded for launch scans. Please try again in a few minutes.' },
   });
 
+  router.use('/billing', createBillingRouter());
+
   router.get('/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
       service: 'shipcheck',
+      database: activeDatabaseEngine,
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  router.get('/me', requireAuth, async (req: AuthRequest, res: Response) => {
+    const user = await resolveAuthenticatedUserRecord(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const limits = getPlanDefinition(user.plan);
+    const [projectsUsed, scansThisMonth] = await Promise.all([
+      store.countProjectsByOwner(user.uid),
+      store.countMonthlyScansByOwner(user.uid),
+    ]);
+    res.json({
+      user,
+      plan: limits,
+      usage: {
+        projectsUsed,
+        scansThisMonth,
+      },
     });
   });
 
@@ -233,7 +273,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       return;
     }
 
-    const { url, projectId } = parsed.data;
+    const { url, projectId, isPublic: requestedPublic } = parsed.data;
     const allowLocalForDemo = isLocalDemoFixtureUrl(url, req);
     const allowLocalScans = process.env.ALLOW_LOCAL_SCANS === 'true' || allowLocalForDemo;
 
@@ -257,11 +297,46 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       }
     }
 
+    let maxPages = getPlanDefinition(PlanTier.AUDIT).maxPagesPerScan;
+    let isPublic = true;
+    const authUser = await resolveAuthenticatedUserRecord(req);
+
+    if (authUser) {
+      const limits = getPlanDefinition(authUser.plan);
+      const monthlyUsed = await store.countMonthlyScansByOwner(authUser.uid);
+      if (monthlyUsed >= limits.monthlyScans) {
+        res.status(403).json({
+          error: `Monthly scan quota reached (${monthlyUsed}/${limits.monthlyScans} on the ${limits.name} plan). Upgrade on /pricing to run more audits.`,
+          code: 'SCAN_QUOTA_EXCEEDED',
+          upgradeUrl: '/pricing',
+        });
+        return;
+      }
+      maxPages = limits.maxPagesPerScan;
+      if (requestedPublic === false) {
+        if (!limits.allowPrivateScans) {
+          res.status(403).json({
+            error: `Private reports require Base or Pro. Your ${limits.name} plan creates public shareable reports.`,
+            code: 'PRIVATE_SCANS_UPGRADE_REQUIRED',
+            upgradeUrl: '/pricing',
+          });
+          return;
+        }
+        isPublic = false;
+      }
+    } else if (requestedPublic === false) {
+      res.status(401).json({
+        error: 'Sign in with a Base or Pro plan to create private launch reports.',
+      });
+      return;
+    }
+
     const scan = await store.createScanRun({
       targetUrl: validated.normalizedUrl,
       triggerType: TriggerType.MANUAL,
       projectId: projectId ?? null,
-      ownerId: req.user?.uid ?? null,
+      ownerId: authUser?.uid ?? req.user?.uid ?? null,
+      isPublic,
     });
 
     const job = {
@@ -269,6 +344,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       shareSlug: scan.shareSlug,
       targetUrl: validated.normalizedUrl,
       allowLocalScans,
+      maxPages,
     };
 
     if (process.env.VERCEL === '1') {
@@ -279,6 +355,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
         shareSlug: scan.shareSlug,
         status: completed?.status ?? scan.status,
         targetUrl: scan.targetUrl,
+        isPublic: scan.isPublic,
       });
       return;
     }
@@ -290,6 +367,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       shareSlug: scan.shareSlug,
       status: scan.status,
       targetUrl: scan.targetUrl,
+      isPublic: scan.isPublic,
     });
   });
 
@@ -299,22 +377,45 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
     res.json({ scans });
   });
 
-  router.get('/scans/:idOrSlug', async (req: Request, res: Response) => {
+  router.get('/scans/mine', requireAuth, async (req: AuthRequest, res: Response) => {
+    const user = await resolveAuthenticatedUserRecord(req);
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+    const scans = await store.listScansByOwner(user?.uid ?? req.user!.uid, limit);
+    res.json({ scans });
+  });
+
+  router.get('/scans/:idOrSlug', optionalAuth, async (req: AuthRequest, res: Response) => {
     const idOrSlug = String(req.params.idOrSlug || '');
     const scan = await store.getScanByIdOrSlug(idOrSlug);
     if (!scan) {
       res.status(404).json({ error: 'Scan report not found.' });
       return;
     }
+    if (!scan.isPublic) {
+      const authUser = await resolveAuthenticatedUserRecord(req);
+      const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+      if (!callerUid || callerUid !== scan.ownerId) {
+        res.status(403).json({ error: 'This launch report is private. Sign in as the project owner to view it.' });
+        return;
+      }
+    }
     res.json({ scan });
   });
 
-  router.get('/scans/:idOrSlug/stream', async (req: Request, res: Response) => {
+  router.get('/scans/:idOrSlug/stream', optionalAuth, async (req: AuthRequest, res: Response) => {
     const idOrSlug = String(req.params.idOrSlug || '');
     const scan = await store.getScanByIdOrSlug(idOrSlug);
     if (!scan) {
       res.status(404).json({ error: 'Scan report not found.' });
       return;
+    }
+    if (!scan.isPublic) {
+      const authUser = await resolveAuthenticatedUserRecord(req);
+      const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+      if (!callerUid || callerUid !== scan.ownerId) {
+        res.status(403).json({ error: 'This launch report is private.' });
+        return;
+      }
     }
 
     res.setHeader('Content-Type', 'text/event-stream');
@@ -385,7 +486,8 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
 
   // Authenticated project & webhook management routes
   router.get('/projects', requireAuth, async (req: AuthRequest, res: Response) => {
-    const projects = await store.listProjectsByOwner(req.user!.uid);
+    const user = await resolveAuthenticatedUserRecord(req);
+    const projects = await store.listProjectsByOwner(user?.uid ?? req.user!.uid);
     res.json({ projects });
   });
 
@@ -394,6 +496,20 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
     if (!parsed.success) {
       res.status(400).json({
         error: parsed.error.issues[0]?.message || 'Invalid project payload.',
+      });
+      return;
+    }
+
+    const user = await resolveAuthenticatedUserRecord(req);
+    const ownerUid = user?.uid ?? req.user!.uid;
+    const limits = getPlanDefinition(user?.plan ?? PlanTier.AUDIT);
+    const currentCount = await store.countProjectsByOwner(ownerUid);
+
+    if (currentCount >= limits.maxProjects) {
+      res.status(403).json({
+        error: `Project limit reached (${currentCount}/${limits.maxProjects} on the ${limits.name} plan). Upgrade on /pricing to track more projects.`,
+        code: 'PROJECT_LIMIT_REACHED',
+        upgradeUrl: '/pricing',
       });
       return;
     }
@@ -415,9 +531,10 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
 
     const project = await store.createProject({
       id: parsed.data.id,
-      ownerId: req.user!.uid,
+      ownerId: ownerUid,
       name: parsed.data.name,
       targetUrl: validated.normalizedUrl,
+      minScoreGate: parsed.data.minScoreGate,
     });
 
     res.status(201).json({ project });
@@ -430,30 +547,52 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       return;
     }
 
-    const validProjects: Array<{ id: string; ownerId: string; name: string; targetUrl: string; webhookToken: string }> = [];
+    const user = await resolveAuthenticatedUserRecord(req);
+    const ownerUid = user?.uid ?? req.user!.uid;
+    const limits = getPlanDefinition(user?.plan ?? PlanTier.AUDIT);
+    const existingCount = await store.countProjectsByOwner(ownerUid);
+    const existingIds = new Set((await store.listProjectsByOwner(ownerUid)).map((p) => p.id));
+
+    const validProjects: Array<{
+      id: string;
+      ownerId: string;
+      name: string;
+      targetUrl: string;
+      webhookToken: string;
+      minScoreGate?: number;
+    }> = [];
+
+    let newAdds = 0;
     for (const p of parsed.data.projects) {
+      const isExisting = existingIds.has(p.id);
+      if (!isExisting && existingCount + newAdds >= limits.maxProjects) {
+        continue;
+      }
       try {
         const allowLocalScans =
           process.env.ALLOW_LOCAL_SCANS === 'true' || isLocalDemoFixtureUrl(p.targetUrl, req);
         const validated = await normalizeAndValidateUrl(p.targetUrl, { allowLocalScans });
+        if (!isExisting) newAdds += 1;
         validProjects.push({
           id: p.id,
-          ownerId: req.user!.uid,
+          ownerId: ownerUid,
           name: p.name,
           targetUrl: validated.normalizedUrl,
           webhookToken: p.webhookToken,
+          minScoreGate: p.minScoreGate,
         });
       } catch {
         // Skip invalid URLs during sync
       }
     }
 
-    const projects = await store.syncProjects(req.user!.uid, validProjects);
+    const projects = await store.syncProjects(ownerUid, validProjects);
     res.json({ projects });
   });
 
   router.post('/projects/:id/rotate-token', requireAuth, async (req: AuthRequest, res: Response) => {
-    const updated = await store.rotateProjectWebhookToken(String(req.params.id), req.user!.uid);
+    const user = await resolveAuthenticatedUserRecord(req);
+    const updated = await store.rotateProjectWebhookToken(String(req.params.id), user?.uid ?? req.user!.uid);
     if (!updated) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -462,7 +601,8 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
   });
 
   router.delete('/projects/:id', requireAuth, async (req: AuthRequest, res: Response) => {
-    const deleted = await store.deleteProject(String(req.params.id), req.user!.uid);
+    const user = await resolveAuthenticatedUserRecord(req);
+    const deleted = await store.deleteProject(String(req.params.id), user?.uid ?? req.user!.uid);
     if (!deleted) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -478,10 +618,24 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       return;
     }
 
+    const owner = await store.getUserByUid(project.ownerId);
+    const limits = getPlanDefinition(owner?.plan ?? PlanTier.AUDIT);
+    const monthlyUsed = await store.countMonthlyScansByOwner(project.ownerId);
+    if (monthlyUsed >= limits.monthlyScans) {
+      res.status(403).json({
+        error: `Project owner reached monthly scan quota (${monthlyUsed}/${limits.monthlyScans} on ${limits.name}).`,
+        code: 'SCAN_QUOTA_EXCEEDED',
+      });
+      return;
+    }
+
     const parsedBody = webhookBodySchema.safeParse(req.body);
     const targetCandidate = parsedBody.success && parsedBody.data?.deployUrl
       ? parsedBody.data.deployUrl
       : project.targetUrl;
+
+    const requestedPublic = parsedBody.success ? parsedBody.data?.isPublic : undefined;
+    const isPublic = requestedPublic === false && limits.allowPrivateScans ? false : true;
 
     const allowLocalScans =
       process.env.ALLOW_LOCAL_SCANS === 'true' || isLocalDemoFixtureUrl(targetCandidate, req);
@@ -503,6 +657,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       triggerType: TriggerType.WEBHOOK,
       projectId: project.id,
       ownerId: project.ownerId,
+      isPublic,
     });
 
     const job = {
@@ -510,6 +665,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       shareSlug: scan.shareSlug,
       targetUrl: validated.normalizedUrl,
       allowLocalScans,
+      maxPages: limits.maxPagesPerScan,
     };
 
     if (process.env.VERCEL === '1') {
@@ -626,12 +782,14 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
           const scan = await store.createScanRun({
             targetUrl: validated.normalizedUrl,
             triggerType: TriggerType.MANUAL,
+            isPublic: true,
           });
           await scanQueue.enqueueAndWait({
             scanId: scan.id,
             shareSlug: scan.shareSlug,
             targetUrl: validated.normalizedUrl,
             allowLocalScans,
+            maxPages: getPlanDefinition(PlanTier.AUDIT).maxPagesPerScan,
           });
 
           const latest = (await store.getScanByIdOrSlug(scan.id)) ?? scan;
@@ -663,7 +821,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
         if (toolName === 'shipcheck_get_report') {
           const slug = String(args.slug || '').trim();
           const report = await store.getScanByIdOrSlug(slug);
-          if (!report) {
+          if (!report || !report.isPublic) {
             replyError(-32001, 'Scan report not found');
             return;
           }
@@ -680,6 +838,14 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
             replyError(-32001, 'Invalid deploy webhook token');
             return;
           }
+          const owner = await store.getUserByUid(project.ownerId);
+          const limits = getPlanDefinition(owner?.plan ?? PlanTier.AUDIT);
+          const monthlyUsed = await store.countMonthlyScansByOwner(project.ownerId);
+          if (monthlyUsed >= limits.monthlyScans) {
+            replyError(-32002, `Monthly scan quota reached (${monthlyUsed}/${limits.monthlyScans})`);
+            return;
+          }
+
           const targetCandidate = args.deployUrl ? String(args.deployUrl) : project.targetUrl;
           const allowLocalScans =
             process.env.ALLOW_LOCAL_SCANS === 'true' || isLocalDemoFixtureUrl(targetCandidate, req);
@@ -689,12 +855,14 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
             triggerType: TriggerType.WEBHOOK,
             projectId: project.id,
             ownerId: project.ownerId,
+            isPublic: true,
           });
           scanQueue.enqueue({
             scanId: scan.id,
             shareSlug: scan.shareSlug,
             targetUrl: validated.normalizedUrl,
             allowLocalScans,
+            maxPages: limits.maxPagesPerScan,
           });
           reply({
             content: [

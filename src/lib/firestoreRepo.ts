@@ -128,12 +128,13 @@ export async function persistScanReportToFirestore(
       passedChecks: [],
     };
 
+    const isPublic = scan.isPublic !== false;
     const batch = writeBatch(db);
     batch.set(reportRef, {
       shareSlug: scan.shareSlug,
       ownerId,
       projectId: scan.projectId ?? '',
-      isPublic: true,
+      isPublic,
       targetUrl: scan.targetUrl.slice(0, 512),
       status: scan.status,
       triggerType: scan.triggerType,
@@ -162,7 +163,7 @@ export async function persistScanReportToFirestore(
       >;
       batch.set(issueRef, {
         ownerId,
-        isPublic: true,
+        isPublic,
         category: issue.category,
         severity: issue.severity,
         title: issue.title.slice(0, 200),
@@ -209,6 +210,7 @@ export async function fetchScanReportFromFirestore(slug: string): Promise<ScanRu
       id: reportSnap.id,
       shareSlug: data.shareSlug,
       ownerId: data.ownerId,
+      isPublic: data.isPublic !== false,
       projectId: data.projectId || null,
       targetUrl: data.targetUrl,
       status: data.status,

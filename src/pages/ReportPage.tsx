@@ -11,6 +11,7 @@ import {
   Copy,
   FileText,
   Info,
+  Lock,
   RefreshCw,
   X,
 } from 'lucide-react';
@@ -88,7 +89,7 @@ function buildMarkdownReport(scan: ScanRun): string {
 }
 
 export function ReportPage({ slug, onNavigate }: ReportPageProps) {
-  const { user, idToken } = useAuth();
+  const { user, idToken, getFreshToken } = useAuth();
   const [scan, setScan] = useState<ScanRun | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -104,7 +105,8 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
 
   const loadScan = useCallback(async () => {
     try {
-      const data = await fetchScanReport(slug);
+      const token = user ? (await getFreshToken()) || idToken : idToken;
+      const data = await fetchScanReport(slug, token);
       setScan(data);
       setLoadError(null);
       return data;
@@ -124,7 +126,7 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
     } finally {
       setLoading(false);
     }
-  }, [slug]);
+  }, [slug, user, idToken, getFreshToken]);
 
   useEffect(() => {
     setLoading(true);
@@ -136,6 +138,13 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
   useEffect(() => {
     if (!scan || (scan.status !== 'QUEUED' && scan.status !== 'RUNNING')) {
       return;
+    }
+
+    if (scan.isPublic === false) {
+      const pollTimer = setInterval(() => {
+        void loadScan();
+      }, 1200);
+      return () => clearInterval(pollTimer);
     }
 
     const es = new EventSource(`/api/scans/${encodeURIComponent(scan.shareSlug)}/stream`);
@@ -164,7 +173,7 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
       es.removeEventListener('progress', handleProgress);
       es.close();
     };
-  }, [scan?.status, scan?.shareSlug, loadScan]);
+  }, [scan?.status, scan?.shareSlug, scan?.isPublic, loadScan]);
 
   useEffect(() => {
     if (
@@ -233,7 +242,12 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
     setRerunning(true);
     try {
       const isDemo = scan.targetUrl.includes('/api/demo/broken-target');
-      const res = await createScan(scan.targetUrl, { isDemo, idToken });
+      const token = user ? (await getFreshToken()) || idToken : idToken;
+      const res = await createScan(scan.targetUrl, {
+        isDemo,
+        isPublic: scan.isPublic,
+        idToken: token,
+      });
       onNavigate(`/reports/${res.shareSlug}`);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to re-run audit.');
@@ -294,7 +308,15 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
           All Scans
         </button>
 
-        <div className="text-xs font-mono text-zinc-500">Report #{scan.shareSlug}</div>
+        <div className="flex items-center gap-2.5 text-xs font-mono text-zinc-500">
+          {!scan.isPublic && (
+            <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
+              <Lock className="w-3 h-3" />
+              Private
+            </span>
+          )}
+          <span>Report #{scan.shareSlug}</span>
+        </div>
       </div>
 
       {/* Live Scan Progress Timeline */}

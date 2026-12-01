@@ -30,7 +30,52 @@ export enum IssueSeverity {
   INFO = 'INFO',
 }
 
+export enum PlanTier {
+  AUDIT = 'AUDIT',
+  BASE = 'BASE',
+  PRO = 'PRO',
+}
+
+export enum SubscriptionStatus {
+  NONE = 'NONE',
+  ACTIVE = 'ACTIVE',
+  TRIALING = 'TRIALING',
+  PAST_DUE = 'PAST_DUE',
+  CANCELED = 'CANCELED',
+}
+
 export type LaunchGrade = 'A' | 'B' | 'C' | 'D' | 'F';
+
+export interface PlanDefinition {
+  tier: PlanTier;
+  name: string;
+  tagline: string;
+  priceMonthlyUsd: number;
+  maxProjects: number;
+  monthlyScans: number;
+  maxPagesPerScan: number;
+  allowPrivateScans: boolean;
+  retentionDays: number;
+  features: string[];
+}
+
+export interface UserRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  plan: PlanTier;
+  subscriptionStatus: SubscriptionStatus;
+  stripeCustomerId: string | null;
+  stripeSubscriptionId: string | null;
+  currentPeriodEnd: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UsageSnapshot {
+  projectsUsed: number;
+  scansThisMonth: number;
+}
 
 export interface ScreenshotEvidence {
   label: string;
@@ -68,6 +113,7 @@ export interface ScanRunRecord {
   id: string;
   shareSlug: string;
   ownerId: string | null;
+  isPublic: boolean;
   targetUrl: string;
   status: ScanStatus;
   triggerType: TriggerType;
@@ -91,6 +137,7 @@ export interface ProjectRecord {
   name: string;
   targetUrl: string;
   webhookToken: string;
+  minScoreGate: number;
   createdAt: string;
   updatedAt: string;
   recentScans?: ScanRunRecord[];

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
+import { SignInModal } from './components/SignInModal';
 import { TopBar } from './components/TopBar';
 import { AuthProvider } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
+import { AccountPage } from './pages/AccountPage';
 import { AgentsPage } from './pages/AgentsPage';
 import { LandingPage } from './pages/LandingPage';
+import { PricingPage } from './pages/PricingPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { ReportPage } from './pages/ReportPage';
 
@@ -36,15 +39,20 @@ function AppRoutes() {
       <main className="flex-1">
         {reportMatch ? (
           <ReportPage slug={reportMatch[1]} onNavigate={navigate} />
+        ) : path.startsWith('/account') ? (
+          <AccountPage onNavigate={navigate} />
         ) : path.startsWith('/projects') ? (
           <ProjectsPage onNavigate={navigate} />
         ) : path.startsWith('/agents') ? (
           <AgentsPage />
+        ) : path.startsWith('/pricing') ? (
+          <PricingPage onNavigate={navigate} />
         ) : (
           <LandingPage onNavigate={navigate} />
         )}
       </main>
       <Footer onNavigate={navigate} />
+      <SignInModal />
     </div>
   );
 }

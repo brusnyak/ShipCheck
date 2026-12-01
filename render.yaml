@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: shipcheck-backend
+    name: shipcheck
     runtime: docker
     dockerfilePath: ./Dockerfile.backend
     plan: free
@@ -10,17 +10,29 @@ services:
         value: production
       - key: PORT
         value: "3000"
-      # Provide your Neon free-tier PostgreSQL connection string in the Render dashboard
-      # (Avoids Render's 30-day expiring free Postgres instances)
+      # Provide your free non-suspending Neon PostgreSQL connection string in the Render dashboard
       - key: DATABASE_URL
         sync: false
+      # Public Render URL (e.g. https://shipcheck.onrender.com) for Stripe Checkout redirects & webhooks
+      - key: APP_URL
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      # Stripe Billing secrets (set in Render Dashboard -> Environment)
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_BASE_MONTHLY
+        sync: false
+      - key: STRIPE_PRICE_PRO_MONTHLY
+        sync: false
+      # Showcase demo target enabled safely for portfolio walkthroughs
       - key: ALLOW_LOCAL_SCANS
         value: "false"
       - key: ENABLE_DEMO_FIXTURE
-        value: "false"
+        value: "true"
       - key: MAX_CONCURRENT_SCANS
         value: "1"
       - key: MAX_PAGES_PER_SCAN
-        value: "4"
-      - key: CORS_ORIGIN
-        sync: false
+        value: "10"

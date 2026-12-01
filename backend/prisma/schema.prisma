@@ -7,6 +7,20 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+enum PlanTier {
+  AUDIT
+  BASE
+  PRO
+}
+
+enum SubscriptionStatus {
+  NONE
+  ACTIVE
+  TRIALING
+  PAST_DUE
+  CANCELED
+}
+
 enum ScanStatus {
   QUEUED
   RUNNING
@@ -39,12 +53,26 @@ enum IssueSeverity {
   INFO
 }
 
+model User {
+  uid                  String             @id
+  email                String             @unique
+  displayName          String
+  plan                 PlanTier           @default(AUDIT)
+  subscriptionStatus   SubscriptionStatus @default(NONE)
+  stripeCustomerId     String?            @unique
+  stripeSubscriptionId String?            @unique
+  currentPeriodEnd     DateTime?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+}
+
 model Project {
   id           String    @id @default(cuid())
   ownerId      String
   name         String
   targetUrl    String
   webhookToken String    @unique
+  minScoreGate Int       @default(80)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
   scanRuns     ScanRun[]
@@ -56,6 +84,7 @@ model ScanRun {
   id           String      @id @default(cuid())
   shareSlug    String      @unique
   ownerId      String?
+  isPublic     Boolean     @default(true)
   targetUrl    String
   status       ScanStatus  @default(QUEUED)
   triggerType  TriggerType @default(MANUAL)
@@ -94,4 +123,10 @@ model ScanIssue {
   @@index([scanRunId])
   @@index([category])
   @@index([severity])
+}
+
+model StripeEvent {
+  eventId     String   @id
+  eventType   String
+  processedAt DateTime @default(now())
 }

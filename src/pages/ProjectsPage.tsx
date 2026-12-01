@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Check,
   Copy,
+  CreditCard,
   LogIn,
   Play,
   Plus,
@@ -33,7 +34,7 @@ interface ProjectsPageProps {
 }
 
 export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
-  const { user, loading: authLoading, signInWithGoogle, getFreshToken } = useAuth();
+  const { user, plan, usage, loading: authLoading, openSignInModal, getFreshToken, refreshAccount } = useAuth();
   const [projects, setProjects] = useState<Project[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
   const [name, setName] = useState('');
@@ -67,12 +68,13 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
       const synced =
         combined.length > 0 ? await syncProjectsToBackend(token, combined) : backendProjects;
       setProjects(synced);
+      void refreshAccount();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to load projects.');
     } finally {
       setLoadingProjects(false);
     }
-  }, [user, getFreshToken]);
+  }, [user, getFreshToken, refreshAccount]);
 
   useEffect(() => {
     if (user) {
@@ -81,6 +83,8 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
       setProjects([]);
     }
   }, [user, loadAllProjects]);
+
+  const atProjectLimit = Boolean(plan && projects.length >= plan.maxProjects);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -104,6 +108,7 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
       setProjects((prev) => [created, ...prev]);
       setName('');
       setTargetUrl('');
+      void refreshAccount();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to create project.');
     } finally {
@@ -121,6 +126,7 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
         isDemo: project.targetUrl.includes('/api/demo/broken-target'),
         idToken: token,
       });
+      void refreshAccount();
       onNavigate(`/reports/${res.shareSlug}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to trigger scan.');
@@ -134,6 +140,7 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
     setErrorMsg(null);
     try {
       const res = await triggerWebhookApi(project.webhookToken);
+      void refreshAccount();
       onNavigate(res.reportPath);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to trigger webhook.');
@@ -167,6 +174,7 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
       await deleteProjectApi(token, projectId);
       await deleteProjectFromFirestore(projectId).catch(() => {});
       setProjects((prev) => prev.filter((p) => p.id !== projectId));
+      void refreshAccount();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to delete project.');
     } finally {
@@ -200,15 +208,15 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
             </h1>
           </div>
           <p className="text-sm sm:text-base text-zinc-600 dark:text-zinc-400 leading-relaxed max-w-xl">
-            Sign in with Google to register staging or production targets, get plug-and-play GitHub PR Action gates and deploy webhooks, and keep your launch score history synced automatically.
+            Sign in with Google or GitHub to register staging or production targets, get plug-and-play GitHub PR Action gates and deploy webhooks, and keep your launch score history synced automatically.
           </p>
           <button
             type="button"
-            onClick={() => void signInWithGoogle()}
+            onClick={openSignInModal}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-semibold text-white transition-colors cursor-pointer"
           >
             <LogIn className="w-4 h-4" />
-            Sign in with Google
+            Sign In with Google or GitHub
           </button>
         </div>
       </div>
@@ -236,14 +244,54 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
         </button>
       </div>
 
+      {/* Plan & Quota Strip */}
+      {plan && usage && (
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+              {plan.name} Plan
+            </span>
+            <span className="text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+              Projects: {projects.length}/{plan.maxProjects}
+            </span>
+            <span className="text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+              Monthly Audits: {usage.scansThisMonth}/{plan.monthlyScans}
+            </span>
+            <span className="text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+              Crawl Depth: {plan.maxPagesPerScan} pages
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('/pricing')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-semibold text-zinc-800 dark:text-zinc-200 transition-colors self-start sm:self-auto cursor-pointer"
+          >
+            <CreditCard className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            {plan.tier === 'PRO' ? 'Billing & Usage' : 'Upgrade Plan'}
+          </button>
+        </div>
+      )}
+
       {/* Create Project Form */}
       <form
         onSubmit={handleCreateProject}
         className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-7 sm:p-8 space-y-5"
       >
-        <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
-          Add Tracked Project
-        </h2>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+            Add Tracked Project
+          </h2>
+          {atProjectLimit && plan && (
+            <button
+              type="button"
+              onClick={() => onNavigate('/pricing')}
+              className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline self-start cursor-pointer"
+            >
+              {plan.name} limit reached ({projects.length}/{plan.maxProjects}) — Upgrade to add more
+            </button>
+          )}
+        </div>
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
           <input
             type="text"
@@ -251,7 +299,8 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
             onChange={(e) => setName(e.target.value)}
             placeholder="Marketing App Staging"
             aria-label="Project Name"
-            className="sm:col-span-4 h-11 px-3.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+            disabled={atProjectLimit}
+            className="sm:col-span-4 h-11 px-3.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
           />
           <input
             type="text"
@@ -259,11 +308,12 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
             onChange={(e) => setTargetUrl(e.target.value)}
             placeholder="https://staging.example.com"
             aria-label="Project Target URL"
-            className="sm:col-span-6 h-11 px-3.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+            disabled={atProjectLimit}
+            className="sm:col-span-6 h-11 px-3.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
           />
           <button
             type="submit"
-            disabled={creating}
+            disabled={creating || atProjectLimit}
             className="sm:col-span-2 h-11 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-sm font-semibold text-white inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -311,7 +361,7 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
     target_url: \${{ env.DEPLOY_URL }}
     shipcheck_url: ${origin}
     webhook_token: \${{ secrets.SHIPCHECK_WEBHOOK_TOKEN }}
-    min_score: 80`;
+    min_score: ${project.minScoreGate ?? 80}`;
 
             const snippetText = activeTab === 'gh' ? ghSnippet : curlSnippet;
             const isBusy = busyProjectId === project.id;

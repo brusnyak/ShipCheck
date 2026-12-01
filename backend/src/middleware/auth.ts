@@ -21,6 +21,25 @@ export interface AuthRequest extends Request {
   user?: DecodedIdToken;
 }
 
+function tryResolveTestUser(token: string): DecodedIdToken | null {
+  if (
+    (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') &&
+    process.env.TEST_AUTH_BYPASS === 'true' &&
+    token.startsWith('test-uid:')
+  ) {
+    const raw = token.slice('test-uid:'.length);
+    const [uidPart, emailPart] = raw.split('|');
+    const uid = uidPart || 'test_user';
+    const email = emailPart || `${uid}@shipcheck.test`;
+    return {
+      uid,
+      email,
+      email_verified: true,
+    } as DecodedIdToken;
+  }
+  return null;
+}
+
 export async function requireAuth(
   req: AuthRequest,
   res: Response,
@@ -28,7 +47,7 @@ export async function requireAuth(
 ): Promise<void> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Sign in with Google to manage projects and deploy webhooks.' });
+    res.status(401).json({ error: 'Sign in to manage projects and deploy webhooks.' });
     return;
   }
 
@@ -38,18 +57,9 @@ export async function requireAuth(
     return;
   }
 
-  // Allow deterministic unit/integration test token override strictly in test environment
-  if (
-    (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') &&
-    process.env.TEST_AUTH_BYPASS === 'true' &&
-    token.startsWith('test-uid:')
-  ) {
-    const uid = token.slice('test-uid:'.length);
-    req.user = {
-      uid,
-      email: `${uid}@shipcheck.test`,
-      email_verified: true,
-    } as DecodedIdToken;
+  const testUser = tryResolveTestUser(token);
+  if (testUser) {
+    req.user = testUser;
     next();
     return;
   }
@@ -75,7 +85,7 @@ export async function optionalAuth(
   next: NextFunction
 ): Promise<void> {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ') || !isConfigured) {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
     next();
     return;
   }
@@ -84,6 +94,19 @@ export async function optionalAuth(
     next();
     return;
   }
+
+  const testUser = tryResolveTestUser(token);
+  if (testUser) {
+    req.user = testUser;
+    next();
+    return;
+  }
+
+  if (!isConfigured) {
+    next();
+    return;
+  }
+
   try {
     req.user = await getAuth().verifyIdToken(token);
   } catch {
