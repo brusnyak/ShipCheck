@@ -10,7 +10,7 @@
 - README still describes the Vercel deployment at `https://shipcheck-lac.vercel.app`. A new Render Docker configuration was added later. Choose one canonical production architecture and make README, deployment config and handoff agree.
 - No real customer usage, paying customers, or client count is evidenced by this repository. Do not claim these unless independently true and documented.
 - Seed data contains four sample users, seven sample projects and sample reports, including synthetic ACTIVE/PRO subscriptions and webhook tokens. Treat all of this as fictional showcase data, not customer evidence. Remove it from production data or isolate it behind an explicit demo-only fixture.
-- The supplied Google Studio summary is directionally consistent with the new files, but several deployment claims are inaccurate (see Hosting decision).
+- README's architecture/tech-stack text also mentions Cloud Firestore persistence, but the reviewed runtime store is Prisma/PostgreSQL or custom SQLite. Confirm whether any Firestore code is actually used; remove the stale Firestore claim if not. Firebase Authentication does not require Firestore or Firestore security rules. The supplied Google Studio summary is directionally consistent with the new files, but several deployment claims are inaccurate (see Hosting decision).
 
 ## Release blockers — fix before inviting external users
 
