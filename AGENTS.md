@@ -4,7 +4,7 @@ Read this file and the linked product documents before making changes.
 
 ## Product guardrails
 
-- Follow `docs/PRODUCT_DIRECTION.md`, `docs/BUSINESS_VALIDITY_SPEC.md` and `docs/REFACTOR_ROADMAP.md`.
+- Follow `docs/PRODUCT_DIRECTION.md`, `docs/BUSINESS_VALIDITY_SPEC.md`, `docs/COMPETITIVE_LANDSCAPE.md`, `docs/CLI_ENGINE_STRATEGY.md` and `docs/REFACTOR_ROADMAP.md`.
 - ShipCheck is an evidence-first decision and readiness system. It helps users decide what is worth pursuing, what to test next, and whether the product/service/software is ready to deliver.
 - Keep three assessment domains distinct: business validity, go-to-market effectiveness, and build/ship readiness. Share evidence and reporting infrastructure, not assumptions or scoring models.
 - Default to validating customer/problem/value/demand before building scale infrastructure ("fish before factory"), except where a minimum technical, regulatory, safety, trust or delivery prerequisite is genuinely necessary.
@@ -12,6 +12,9 @@ Read this file and the linked product documents before making changes.
 - Evidence and uncertainty must be visible. Unknown is never a pass.
 - AI may help research, classify, summarise and propose experiments. It cannot invent evidence, fabricate customer quotes, mark assumptions as validated, or silently change the decision.
 - No numeric overall viability score until a published method is tested against real cases and shown to be calibrated/useful.
+- Do not rewrite the CLI in Rust or clone a competitor wholesale without a measured requirement, licence/provenance review and owner approval.
+- Prefer specialist-tool adapters for commodity scanning; build original evidence, decision and domain-specific workflow capabilities.
+- Record upstream code/rule/data provenance and preserve required notices. Never assume an engine licence covers its rules or datasets.
 - Do not expand scope into generic coaching, financial/legal advice, business-plan generation or autonomous business operation.
 
 ## Execution and verification
