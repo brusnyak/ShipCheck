@@ -15,7 +15,10 @@ This roadmap is staged and gated. It is not permission for an agent to build eve
 - Run clean install, lint, typecheck, unit/integration tests, build and E2E where scripts exist. Record exact commands, versions, exit codes, logs and commit SHA. Do not silently repair baseline failures.
 - Run the new repository self-check added in commit `95f9d8862e1bc8bea99cc22324194d4b403e7185` (inspect the actual package script first). Save the complete report.
 - Critically evaluate the self-check itself: coverage, false positives, false negatives, file traversal/exclusions, evidence/line accuracy, deterministic output, exit codes, SARIF validity and whether scanning its own implementation causes blind spots. Add independent fixtures; do not treat a clean self-scan as proof of correctness.
-- Compare the current implementation against AI Shipcheck's approach without copying code/rules. Identify useful practices and where the tools differ.
+- Compare the current implementation against AI Shipcheck, Bearer, Semgrep, Trivy, Gitleaks, OSV-Scanner, Lighthouse CI and OWASP ZAP. Use docs/COMPETITIVE_LANDSCAPE.md and docs/CLI_ENGINE_STRATEGY.md; distinguish direct competitors from specialist complements.
+- Inspect AI Shipcheck's MIT licence and exact upstream commit. Produce a file/rule-level reuse proposal with attribution/provenance; do not copy wholesale or rewrite in Rust during Phase 0.
+- Assess the exact-name product collision at useshipcheck.dev. Recommend brand clearance/rename options; do not make a trademark conclusion.
+- Benchmark candidate scanners on the same pinned fixture corpus and record accuracy, runtime, memory, coverage, output compatibility, privacy and licence constraints.
 - Review security/data flow, especially browser SSRF/egress, secrets, auth/ownership, billing/webhook retry, persistence, queue durability and synthetic seed data. Reproduce claims before changing code.
 - Produce KEEP / REFACTOR / REMOVE / DEFER / UNKNOWN inventory and a small PR sequence.
 
@@ -28,7 +31,9 @@ This roadmap is staged and gated. It is not permission for an agent to build eve
 - Choose a modular-monolith architecture and a single canonical runtime/deployment model based on Phase 0 evidence.
 - Define shared hypothesis/evidence/check/result primitives, provenance, timestamps, status, confidence, severity/risk where applicable, coverage and schema version.
 - Keep business evidence and technical scanner findings as distinct typed domains; share storage/reporting patterns only where semantics genuinely match.
-- Define deterministic CLI/API/report contracts and compatibility strategy.
+- Define deterministic CLI/API/report contracts and compatibility strategy using docs/CLI_ENGINE_STRATEGY.md.
+- Choose native checks vs external adapters vs unsupported coverage per capability; publish a versioned coverage matrix.
+- Keep TypeScript unless Phase 0 benchmarks demonstrate a material user-facing reason for a Rust implementation.
 - Remove or defer modules only with usage/dependency evidence and tests.
 - No microservices or dashboard rewrite by default.
 
@@ -80,6 +85,8 @@ This roadmap is staged and gated. It is not permission for an agent to build eve
 **Goal:** retain ShipCheck's strongest technical entry point as a reliable product.
 
 - Extract repository assessment into a local-first CLI; no login or network required by default.
+- Reuse proven rule-quality practices and selectively port/adapt MIT-licensed AI Shipcheck rules only with provenance, retained notices and independent fixtures.
+- Integrate specialist scanners through optional, pinned adapters where this is cheaper and more reliable than maintaining duplicate rules.
 - Keep deployed-site/browser scanning as a separate adapter with strict isolation and bounded resources.
 - Provide terminal, JSON and Markdown outputs; stable exit codes and versioned schemas.
 - Add GitHub Action/SARIF only after CLI and evidence contracts are stable.
@@ -124,6 +131,10 @@ Deliver:
 4. fixture plan for scanner correctness and false-positive/negative testing;
 5. data-flow/security/deployment findings with file/line evidence;
 6. comparison with AI Shipcheck's design principles;
-7. proposed small PR sequence for Phases 1–7.
+7. competitive comparison and a scanner capability matrix (native / adapter / defer / unsupported);
+8. selective AI Shipcheck reuse proposal with exact upstream commit, licence notice/provenance plan and independent fixture requirements;
+9. TypeScript-vs-Rust benchmark and recommendation (default: keep TypeScript unless measured evidence says otherwise);
+10. brand collision/clearance recommendation for useshipcheck.dev;
+11. proposed small PR sequence for Phases 1–7.
 
 Every result must be PASS / FAIL / BLOCKED with evidence. Mark unavailable environments, credentials or external settings BLOCKED; do not invent results.
