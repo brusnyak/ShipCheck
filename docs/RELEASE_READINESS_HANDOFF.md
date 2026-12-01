@@ -6,8 +6,10 @@
 
 1. [Product direction](PRODUCT_DIRECTION.md)
 2. [Business validity specification](BUSINESS_VALIDITY_SPEC.md)
-3. [Refactor and product roadmap](REFACTOR_ROADMAP.md)
-4. [Agent rules](../AGENTS.md)
+3. [Competitive landscape](COMPETITIVE_LANDSCAPE.md)
+4. [CLI and scanner engine strategy](CLI_ENGINE_STRATEGY.md)
+5. [Refactor and product roadmap](REFACTOR_ROADMAP.md)
+6. [Agent rules](../AGENTS.md)
 
 ## Current known baseline
 
@@ -40,8 +42,11 @@ Before editing implementation:
 3. Evaluate the new self-check against independent fixtures. Check false positives/negatives, evidence line accuracy, scanner self-exemptions, exclusions, determinism, output contract, exit codes and SARIF validity.
 4. Map routes, modules, dependencies, environment variables, data flow, deployment targets and security boundaries.
 5. Reproduce potential SSRF, auth/ownership, billing/webhook, seed-data, persistence and queue risks before proposing fixes.
-6. Compare useful AI Shipcheck principles without copying source/rules/fixtures.
-7. Deliver the inventory, baseline report, self-check assessment, security review and a small sequenced PR plan.
+6. Compare AI Shipcheck, Bearer, Semgrep, Trivy, Gitleaks, OSV-Scanner, Lighthouse CI and OWASP ZAP. Separate direct competitors from tools we should integrate.
+7. Inspect AI Shipcheck's MIT licence and prepare a file/rule-level selective reuse proposal. Preserve notices and provenance; add independent fixtures. Do not copy the full tool blindly.
+8. Benchmark TypeScript CLI performance before considering Rust. Default recommendation is to keep TypeScript until measured evidence justifies a rewrite.
+9. Assess the exact-name collision with https://useshipcheck.dev/ and recommend brand clearance or a rename; do not give a legal conclusion.
+10. Deliver the inventory, baseline report, self-check assessment, security review, competitive capability matrix, reuse/licensing proposal, CLI language recommendation and small sequenced PR plan.
 
 **Do not** merge, refactor broadly, add more scanner rules, change production infrastructure, configure live billing/auth, or delete data during Phase 0.
 
@@ -55,6 +60,18 @@ Every claim needs evidence. Use PASS / FAIL / BLOCKED and include:
 - remaining risks and next owner action.
 
 A green deployment status is not a test-suite pass. A successful self-scan is not proof of scanner accuracy. A good-looking business report is not proof of customer demand.
+
+## Competitive and implementation references
+
+- AI Shipcheck source and MIT licence: https://github.com/sinceaihq/ai-shipcheck
+- Bearer CLI architecture/licence: https://github.com/Bearer/bearer
+- Semgrep CE: https://semgrep.dev/products/community-edition/
+- Trivy repository scan: https://trivy.dev/docs/latest/guide/target/repository/
+- Gitleaks: https://gitleaks.io/
+- OSV-Scanner: https://google.github.io/osv-scanner/usage/
+- Lighthouse CI: https://github.com/GoogleChrome/lighthouse-ci
+- OWASP ZAP Automation Framework: https://www.zaproxy.org/docs/automate/automation-framework/
+- Same-name product collision: https://useshipcheck.dev/
 
 ## Research basis
 
