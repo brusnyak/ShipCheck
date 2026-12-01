@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   FileText,
   Info,
   Lock,
@@ -237,6 +238,29 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
     setTimeout(() => setCopiedLink(false), 2000);
   };
 
+  const handleDownloadSarif = async () => {
+    if (!scan) return;
+    try {
+      const token = user ? (await getFreshToken()) || idToken : idToken;
+      const res = await fetch(`/api/scans/${encodeURIComponent(scan.shareSlug)}/sarif`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) throw new Error('Unable to export SARIF report.');
+      const sarif = await res.json();
+      const blob = new Blob([JSON.stringify(sarif, null, 2)], { type: 'application/sarif+json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `shipcheck-${scan.shareSlug}.sarif.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to export SARIF.');
+    }
+  };
+
   const handleRerun = async () => {
     if (!scan) return;
     setRerunning(true);
@@ -425,6 +449,46 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
               <ScoreGauge score={scan.score ?? 0} grade={scan.grade ?? 'F'} />
 
               <div className="flex-1 min-w-0 space-y-2">
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                  {(() => {
+                    const verdict =
+                      scan.summary?.verdict ??
+                      ((scan.summary?.criticalCount ?? 0) > 0 || (scan.score ?? 0) < 60
+                        ? 'NOT_READY'
+                        : (scan.score ?? 0) < 85
+                          ? 'NEEDS_WORK'
+                          : 'READY');
+                    const blockers = scan.summary?.blockerCount ?? scan.summary?.criticalCount ?? 0;
+                    if (verdict === 'READY') {
+                      return (
+                        <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                          READY TO SHIP
+                        </span>
+                      );
+                    }
+                    if (verdict === 'NEEDS_WORK') {
+                      return (
+                        <span className="font-mono font-bold text-amber-700 dark:text-amber-400">
+                          NEEDS WORK
+                        </span>
+                      );
+                    }
+                    return (
+                      <span className="font-mono font-bold text-rose-700 dark:text-rose-400">
+                        NOT READY{blockers > 0 ? ` · ${blockers} blocking` : ''}
+                      </span>
+                    );
+                  })()}
+                  {scan.summary?.detectedStack && scan.summary.detectedStack.length > 0 && (
+                    <>
+                      <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
+                      <span className="text-zinc-600 dark:text-zinc-300">
+                        Stack: {scan.summary.detectedStack.join(', ')}
+                      </span>
+                    </>
+                  )}
+                </div>
+
                 <h1 className="text-lg sm:text-xl font-semibold font-mono text-zinc-900 dark:text-zinc-100 break-all">
                   {scan.targetUrl}
                 </h1>
@@ -440,6 +504,15 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>{scan.triggerType === 'WEBHOOK' ? 'Deploy Webhook' : 'Manual Scan'}</span>
+                  {scan.summary?.assessmentCoverage && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">
+                        {scan.summary.assessmentCoverage.assessedCategories}/
+                        {scan.summary.assessmentCoverage.totalCategories} categories scored
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -460,6 +533,14 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                       Copy Markdown Bug Report
                     </>
                   )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadSarif()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export SARIF
                 </button>
                 <button
                   type="button"
@@ -489,6 +570,43 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                 </button>
               </div>
             </div>
+
+            {/* Category Breakdown Bars (when present) */}
+            {scan.summary?.categoryScores && scan.summary.categoryScores.length > 0 && (
+              <div className="pt-5 border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-3">
+                {scan.summary.categoryScores.map((cat) => {
+                  const catScore = cat.score ?? 0;
+                  const barColor =
+                    cat.status === 'unassessed'
+                      ? 'bg-zinc-300 dark:bg-zinc-700'
+                      : catScore >= 90
+                        ? 'bg-emerald-600 dark:bg-emerald-500'
+                        : catScore >= 70
+                          ? 'bg-amber-500'
+                          : 'bg-rose-600 dark:bg-rose-500';
+                  return (
+                    <div key={cat.category} className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                          {CATEGORY_LABELS[cat.category]}
+                        </span>
+                        <span className="font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                          {cat.status === 'unassessed'
+                            ? 'unassessed'
+                            : `${catScore}/100${cat.findingsCount > 0 ? ` · ${cat.findingsCount}f` : ''}`}
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-zinc-100 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${barColor}`}
+                          style={{ width: cat.status === 'unassessed' ? '0%' : `${catScore}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Summary Metrics & Passed Checks */}
             <div className="pt-5 border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-1 md:grid-cols-12 gap-6">
@@ -689,6 +807,22 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                             <span className="text-zinc-700 dark:text-zinc-300 font-medium">
                               {CATEGORY_LABELS[issue.category]}
                             </span>
+                            {typeof issue.evidence?.ruleId === 'string' && (
+                              <>
+                                <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                                <span className="font-mono text-zinc-500 dark:text-zinc-400">
+                                  {issue.evidence.ruleId}
+                                </span>
+                              </>
+                            )}
+                            {typeof issue.evidence?.confidence === 'string' && (
+                              <>
+                                <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                                <span className="text-zinc-500 dark:text-zinc-400">
+                                  confidence {issue.evidence.confidence}
+                                </span>
+                              </>
+                            )}
                             <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
                             <span className="font-mono text-zinc-500 dark:text-zinc-400 truncate max-w-md">
                               {issue.pageUrl}

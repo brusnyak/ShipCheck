@@ -65,7 +65,11 @@ export async function runDualModeAudit(
   const scored = calculateScore(
     auditResult.issues,
     auditResult.passedChecks,
-    auditResult.screenshots ?? []
+    auditResult.screenshots ?? [],
+    {
+      detectedStack: auditResult.detectedStack,
+      unassessedCategories: auditResult.unassessedCategories,
+    }
   );
   const durationMs = Math.max(1, Date.now() - startTime);
 

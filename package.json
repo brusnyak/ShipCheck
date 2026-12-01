@@ -19,6 +19,7 @@
     "test": "vitest run",
     "test:e2e": "playwright test",
     "mcp": "tsx mcp/shipcheck-mcp.ts",
+    "check:ship": "tsx scripts/shipcheck-code.ts .",
     "prisma:generate": "prisma generate --schema=backend/prisma/schema.prisma",
     "prisma:push": "prisma db push --schema=backend/prisma/schema.prisma"
   },

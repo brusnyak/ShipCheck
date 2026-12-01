@@ -10,8 +10,18 @@ export type IssueCategory =
   | 'SECURITY';
 export type IssueSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
 export type LaunchGrade = 'A' | 'B' | 'C' | 'D' | 'F';
+export type ShipVerdict = 'READY' | 'NEEDS_WORK' | 'NOT_READY';
+export type CategoryStatus = 'assessed' | 'unassessed';
 export type PlanTier = 'AUDIT' | 'BASE' | 'PRO';
 export type SubscriptionStatus = 'NONE' | 'ACTIVE' | 'TRIALING' | 'PAST_DUE' | 'CANCELED';
+
+export interface CategoryScoreEntry {
+  category: IssueCategory;
+  score: number | null;
+  status: CategoryStatus;
+  findingsCount: number;
+  blockerCount: number;
+}
 
 export interface PlanDefinition {
   tier: PlanTier;
@@ -68,10 +78,19 @@ export interface ScreenshotEvidence {
 }
 
 export interface ScanSummary {
+  verdict?: ShipVerdict;
+  blockerCount?: number;
   criticalCount: number;
   warningCount: number;
   infoCount: number;
   passedChecks: string[];
+  detectedStack?: string[];
+  categoryScores?: CategoryScoreEntry[];
+  assessmentCoverage?: {
+    assessedCategories: number;
+    totalCategories: number;
+    unassessedCategories: IssueCategory[];
+  };
   screenshots?: ScreenshotEvidence[];
 }
 

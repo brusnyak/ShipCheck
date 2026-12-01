@@ -271,6 +271,37 @@ export function AgentsPage() {
           </div>
         </details>
       </section>
+
+      {/* Zero-Upload Local Static CLI & SARIF 2.1.0 CI Gate */}
+      <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-7 sm:p-8 space-y-5">
+        <div className="space-y-1.5">
+          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+            Local Static Readiness CLI &amp; SARIF 2.1.0 Export
+          </h2>
+          <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+            Pair live-URL runtime verification with zero-upload local repository checks before pushing. Outputs Terminal, Markdown, JSON, or OASIS SARIF 2.1.0 for GitHub Code Scanning.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <div className="text-[11px] font-mono uppercase tracking-wider text-zinc-500">
+              Pre-push Repo Readiness Gate
+            </div>
+            <pre className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 text-xs font-mono text-zinc-800 dark:text-zinc-200 overflow-x-auto">
+              npx tsx scripts/shipcheck-code.ts . --fail-on critical
+            </pre>
+          </div>
+          <div className="space-y-2">
+            <div className="text-[11px] font-mono uppercase tracking-wider text-zinc-500">
+              Download Live Scan SARIF 2.1.0
+            </div>
+            <pre className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 text-xs font-mono text-zinc-800 dark:text-zinc-200 overflow-x-auto">
+              {`curl -fsSL "${origin}/api/scans/<shareSlug>/sarif" -o shipcheck.sarif`}
+            </pre>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

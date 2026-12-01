@@ -14,9 +14,10 @@ npm run dev
 
 - Opens on `http://localhost:3000`.
 - When `DATABASE_URL` is unset, `backend/src/db/store.ts` automatically runs `SqliteStore` (`backend/data/shipcheck.db`) and seeds 4 demo accounts (`email.trader4u@gmail.com` on **Audit**, `demetro.by@gmail.com` on **Pro**, plus 2 showcase accounts), 7 projects, and 13 graded audits.
-- Run tests anytime:
+- Run tests and static readiness gate anytime:
   ```bash
   npm test
+  npm run check:ship
   npm run lint
   ```
 

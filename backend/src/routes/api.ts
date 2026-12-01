@@ -5,6 +5,7 @@ import { activeDatabaseEngine, store } from '../db/store.ts';
 import { optionalAuth, requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import { getPlanDefinition } from '../plans.ts';
 import { scanQueue } from '../scanner/queue.ts';
+import { buildSarifReport } from '../scanner/sarif.ts';
 import { normalizeAndValidateUrl, SsrfGuardError } from '../security/ssrf.ts';
 import { PlanTier, ScanStatus, TriggerType, type UserRecord } from '../types.ts';
 import { createBillingRouter } from './billing.ts';
@@ -400,6 +401,26 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       }
     }
     res.json({ scan });
+  });
+
+  router.get('/scans/:idOrSlug/sarif', optionalAuth, async (req: AuthRequest, res: Response) => {
+    const idOrSlug = String(req.params.idOrSlug || '');
+    const scan = await store.getScanByIdOrSlug(idOrSlug);
+    if (!scan) {
+      res.status(404).json({ error: 'Scan report not found.' });
+      return;
+    }
+    if (!scan.isPublic) {
+      const authUser = await resolveAuthenticatedUserRecord(req);
+      const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+      if (!callerUid || callerUid !== scan.ownerId) {
+        res.status(403).json({ error: 'This launch report is private. Sign in as the project owner to export SARIF.' });
+        return;
+      }
+    }
+    res.setHeader('Content-Type', 'application/sarif+json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="shipcheck-${scan.shareSlug}.sarif.json"`);
+    res.json(buildSarifReport(scan));
   });
 
   router.get('/scans/:idOrSlug/stream', optionalAuth, async (req: AuthRequest, res: Response) => {

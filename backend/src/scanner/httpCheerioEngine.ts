@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import { IssueCategory, IssueSeverity, ScanIssueInput } from '../types.ts';
 import { normalizeAndValidateUrl } from '../security/ssrf.ts';
+import { auditSecurityHeaders, detectExposedClientSecrets, detectTechStack } from './checks.ts';
 import type { EngineAuditResult, ProgressCallback } from './playwrightEngine.ts';
 
 const DEFAULT_MAX_PAGES = 4;
@@ -69,6 +70,8 @@ export async function runHttpCheerioAudit(
   const visited = new Set<string>();
   const queue: string[] = [targetUrl];
   const origin = new URL(targetUrl).origin;
+  let detectedStack: string[] = [];
+  let firstPageHeaders: Record<string, string | undefined> = {};
 
   let consoleIssuesCount = 0;
   let networkIssuesCount = 0;
@@ -126,58 +129,15 @@ export async function runHttpCheerioAudit(
     }
 
     if (pageIndex === 1) {
-      const parsedTarget = new URL(finalUrl);
-      if (parsedTarget.protocol !== 'https:' && parsedTarget.hostname !== '127.0.0.1' && parsedTarget.hostname !== 'localhost') {
+      const headerMap: Record<string, string | undefined> = {};
+      res.headers.forEach((value, key) => {
+        headerMap[key.toLowerCase()] = value;
+      });
+      firstPageHeaders = headerMap;
+      const headerIssues = auditSecurityHeaders(headerMap, finalUrl);
+      for (const secIssue of headerIssues) {
         securityIssuesCount += 1;
-        addIssue({
-          category: IssueCategory.SECURITY,
-          severity: IssueSeverity.CRITICAL,
-          title: 'Site is not served over HTTPS',
-          description: 'Plaintext HTTP exposes traffic and credentials in transit.',
-          remediation: 'Provision TLS certificates and enforce HTTPS redirects.',
-          pageUrl: finalUrl,
-          evidence: { protocol: parsedTarget.protocol },
-        });
-      }
-
-      if (!res.headers.get('x-content-type-options')) {
-        securityIssuesCount += 1;
-        addIssue({
-          category: IssueCategory.SECURITY,
-          severity: IssueSeverity.WARNING,
-          title: 'Missing X-Content-Type-Options header',
-          description: 'Response lacks "X-Content-Type-Options: nosniff" MIME-sniffing protection.',
-          remediation: 'Add "X-Content-Type-Options: nosniff" to HTTP responses.',
-          pageUrl: finalUrl,
-          evidence: { missingHeader: 'x-content-type-options' },
-        });
-      }
-
-      if (!res.headers.get('content-security-policy')) {
-        securityIssuesCount += 1;
-        addIssue({
-          category: IssueCategory.SECURITY,
-          severity: IssueSeverity.INFO,
-          title: 'No Content-Security-Policy header detected',
-          description: 'Adding a Content-Security-Policy header strengthens protection against XSS.',
-          remediation: 'Configure a baseline Content-Security-Policy header.',
-          pageUrl: finalUrl,
-          evidence: { missingHeader: 'content-security-policy' },
-        });
-      }
-
-      const poweredBy = res.headers.get('x-powered-by');
-      if (poweredBy) {
-        securityIssuesCount += 1;
-        addIssue({
-          category: IssueCategory.SECURITY,
-          severity: IssueSeverity.INFO,
-          title: 'Server framework exposed via X-Powered-By',
-          description: `Response exposes "X-Powered-By: ${poweredBy}".`,
-          remediation: 'Disable the X-Powered-By header in Express or your edge proxy.',
-          pageUrl: finalUrl,
-          evidence: { xPoweredBy: poweredBy },
-        });
+        addIssue(secIssue);
       }
     }
 
@@ -187,7 +147,29 @@ export async function runHttpCheerioAudit(
     }
 
     const html = await res.text();
+    if (pageIndex === 1) {
+      detectedStack = detectTechStack(html, firstPageHeaders);
+    }
+    const secretIssues = detectExposedClientSecrets(html, finalUrl);
+    for (const secIssue of secretIssues) {
+      securityIssuesCount += 1;
+      addIssue(secIssue);
+    }
+
     const $ = cheerio.load(html);
+    const htmlLang = $('html').attr('lang')?.trim() || '';
+    if (!htmlLang) {
+      seoIssuesCount += 1;
+      addIssue({
+        category: IssueCategory.SEO,
+        severity: IssueSeverity.INFO,
+        title: 'Missing lang attribute on <html> element',
+        description: 'Document root lacks a lang attribute (e.g. lang="en") needed by assistive technology.',
+        remediation: 'Add lang="en" to the <html> tag.',
+        pageUrl: finalUrl,
+        evidence: { ruleId: 'a11y/html-lang', confidence: 'high' },
+      });
+    }
 
     // SEO checks
     const title = $('title').first().text().trim();
@@ -382,5 +364,7 @@ export async function runHttpCheerioAudit(
     issues,
     passedChecks,
     pagesScanned: visited.size,
+    detectedStack,
+    unassessedCategories: [],
   };
 }

@@ -1,6 +1,7 @@
 import { chromium, type Browser, type Page } from 'playwright';
 import { IssueCategory, IssueSeverity, ScanIssueInput, ScreenshotEvidence } from '../types.ts';
 import { normalizeAndValidateUrl } from '../security/ssrf.ts';
+import { auditSecurityHeaders, detectExposedClientSecrets, detectTechStack } from './checks.ts';
 
 export class PlaywrightLaunchError extends Error {
   constructor(message: string, cause?: unknown) {
@@ -14,6 +15,8 @@ export interface EngineAuditResult {
   passedChecks: string[];
   pagesScanned: number;
   screenshots?: ScreenshotEvidence[];
+  detectedStack?: string[];
+  unassessedCategories?: IssueCategory[];
 }
 
 export type ProgressCallback = (step: string, label: string, progressPct: number, pagesScanned: number) => void;
@@ -86,6 +89,7 @@ export async function runPlaywrightAudit(
   const visited = new Set<string>();
   const queue: string[] = [targetUrl];
   const origin = new URL(targetUrl).origin;
+  let detectedStack: string[] = [];
 
   let consoleIssuesCount = 0;
   let networkIssuesCount = 0;
@@ -188,57 +192,17 @@ export async function runPlaywrightAudit(
 
           if (pageIndex === 1) {
             const headers = mainResponse.headers();
-            const parsedTarget = new URL(currentUrl);
-            if (parsedTarget.protocol !== 'https:' && parsedTarget.hostname !== '127.0.0.1' && parsedTarget.hostname !== 'localhost') {
+            const headerIssues = auditSecurityHeaders(headers, currentUrl);
+            for (const secIssue of headerIssues) {
               securityIssuesCount += 1;
-              addIssue({
-                category: IssueCategory.SECURITY,
-                severity: IssueSeverity.CRITICAL,
-                title: 'Site is not served over HTTPS',
-                description: 'Plaintext HTTP leaves user sessions and API payloads exposed to interception.',
-                remediation: 'Enable TLS/HTTPS and configure automatic HTTP-to-HTTPS redirects at your edge or load balancer.',
-                pageUrl: currentUrl,
-                evidence: { protocol: parsedTarget.protocol },
-              });
+              addIssue(secIssue);
             }
-
-            if (!headers['x-content-type-options']) {
+            const htmlContent = await page.content().catch(() => '');
+            detectedStack = detectTechStack(htmlContent, headers);
+            const secretIssues = detectExposedClientSecrets(htmlContent, currentUrl);
+            for (const secIssue of secretIssues) {
               securityIssuesCount += 1;
-              addIssue({
-                category: IssueCategory.SECURITY,
-                severity: IssueSeverity.WARNING,
-                title: 'Missing X-Content-Type-Options header',
-                description: 'Responses lack "X-Content-Type-Options: nosniff", allowing browsers to MIME-sniff untrusted payloads.',
-                remediation: 'Set "X-Content-Type-Options: nosniff" via Helmet or your reverse proxy configuration.',
-                pageUrl: currentUrl,
-                evidence: { missingHeader: 'x-content-type-options' },
-              });
-            }
-
-            if (!headers['content-security-policy']) {
-              securityIssuesCount += 1;
-              addIssue({
-                category: IssueCategory.SECURITY,
-                severity: IssueSeverity.INFO,
-                title: 'No Content-Security-Policy header detected',
-                description: 'A Content-Security-Policy (CSP) helps mitigate XSS by restricting allowed script and resource origins.',
-                remediation: 'Configure a baseline Content-Security-Policy header tuned to your trusted script and asset origins.',
-                pageUrl: currentUrl,
-                evidence: { missingHeader: 'content-security-policy' },
-              });
-            }
-
-            if (headers['x-powered-by']) {
-              securityIssuesCount += 1;
-              addIssue({
-                category: IssueCategory.SECURITY,
-                severity: IssueSeverity.INFO,
-                title: 'Server framework exposed via X-Powered-By',
-                description: `Response exposes "X-Powered-By: ${headers['x-powered-by']}", leaking runtime stack details.`,
-                remediation: 'Disable the X-Powered-By header (e.g. app.disable("x-powered-by") or Helmet).',
-                pageUrl: currentUrl,
-                evidence: { xPoweredBy: headers['x-powered-by'] },
-              });
+              addIssue(secIssue);
             }
           }
         }
@@ -297,7 +261,7 @@ export async function runPlaywrightAudit(
           }
         }
 
-        // DOM inspection for broken images, SEO tags, and internal links
+        // DOM inspection for broken images, accessibility tags, SEO tags, and internal links
         const domReport = await page.evaluate(() => {
           const imgs = Array.from(document.querySelectorAll('img')).map((img) => ({
             src: img.getAttribute('src') || '',
@@ -306,6 +270,7 @@ export async function runPlaywrightAudit(
             naturalWidth: img.naturalWidth,
           }));
           const title = document.title?.trim() || '';
+          const htmlLang = document.documentElement?.getAttribute('lang')?.trim() || '';
           const description = document.querySelector('meta[name="description"]')?.getAttribute('content')?.trim() || '';
           const viewport = document.querySelector('meta[name="viewport"]')?.getAttribute('content')?.trim() || '';
           const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content')?.trim() || '';
@@ -314,7 +279,7 @@ export async function runPlaywrightAudit(
             .map((a) => (a as HTMLAnchorElement).href)
             .filter(Boolean);
 
-          return { imgs, title, description, viewport, ogTitle, ogImage, links };
+          return { imgs, title, htmlLang, description, viewport, ogTitle, ogImage, links };
         });
 
         for (const img of domReport.imgs) {
@@ -327,9 +292,33 @@ export async function runPlaywrightAudit(
               description: `Image element with src "${img.src || '(empty)'}" rendered with 0px width.`,
               remediation: 'Ensure the image URL resolves to a valid image file and is bundled into your public/assets directory.',
               pageUrl: currentUrl,
-              evidence: img,
+              evidence: { ...img, ruleId: 'asset/broken-img', confidence: 'high', isBlocker: true },
+            });
+          } else if (img.alt === null) {
+            seoIssuesCount += 1;
+            addIssue({
+              category: IssueCategory.SEO,
+              severity: IssueSeverity.INFO,
+              title: 'Image element missing alt attribute',
+              description: `Image "${img.src || '(inline)'}" has no alt attribute for screen readers.`,
+              remediation: 'Add descriptive alt text (or alt="" for purely decorative images).',
+              pageUrl: currentUrl,
+              evidence: { ruleId: 'a11y/img-alt', confidence: 'high', src: img.src },
             });
           }
+        }
+
+        if (!domReport.htmlLang) {
+          seoIssuesCount += 1;
+          addIssue({
+            category: IssueCategory.SEO,
+            severity: IssueSeverity.INFO,
+            title: 'Missing lang attribute on <html> element',
+            description: 'Document root lacks a lang attribute (e.g. lang="en") needed by assistive technology.',
+            remediation: 'Add lang="en" (or your primary locale) to the <html> tag.',
+            pageUrl: currentUrl,
+            evidence: { ruleId: 'a11y/html-lang', confidence: 'high' },
+          });
         }
 
         if (!domReport.title) {
@@ -495,5 +484,7 @@ export async function runPlaywrightAudit(
     passedChecks,
     pagesScanned: visited.size,
     screenshots,
+    detectedStack,
+    unassessedCategories: [],
   };
 }

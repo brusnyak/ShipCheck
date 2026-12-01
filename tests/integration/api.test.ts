@@ -77,8 +77,16 @@ describe('ShipCheck API integration tests', () => {
     expect(scan).toBeTruthy();
     expect(scan.status).toBe('COMPLETED');
     expect(scan.score).toBeLessThan(80);
+    expect(scan.summary.verdict).toBe('NOT_READY');
+    expect(scan.summary.categoryScores).toHaveLength(6);
     expect(scan.summary.criticalCount).toBeGreaterThanOrEqual(2);
     expect(scan.issues.some((i: any) => i.severity === 'CRITICAL')).toBe(true);
+
+    const sarifPublic = await request(server).get(`/api/scans/${createRes.body.shareSlug}/sarif`);
+    expect(sarifPublic.status).toBe(200);
+    expect(sarifPublic.headers['content-type']).toMatch(/sarif\+json/i);
+    expect(sarifPublic.body.version).toBe('2.1.0');
+    expect(sarifPublic.body.runs[0].results.length).toBeGreaterThanOrEqual(2);
   });
 
   it('requires authentication for /api/projects and triggers scans via deploy webhook', async () => {
@@ -136,7 +144,8 @@ describe('ShipCheck API integration tests', () => {
     expect(callRes.status).toBe(200);
     const payload = JSON.parse(callRes.body.result.content[0].text);
     expect(payload.status).toBe('COMPLETED');
-    expect(payload.grade).toBe('F');
+    expect(['D', 'F']).toContain(payload.grade);
+    expect(payload.summary.verdict).toBe('NOT_READY');
     expect(payload.summary.criticalCount).toBeGreaterThanOrEqual(2);
   });
 
@@ -257,13 +266,22 @@ describe('ShipCheck API integration tests', () => {
     expect(privScan.status).toBe(202);
     expect(privScan.body.isPublic).toBe(false);
 
-    // Unauthenticated caller cannot view private report, owner can
+    // Unauthenticated caller cannot view private report or SARIF export; owner can
     const unauthReport = await request(server).get(`/api/scans/${privScan.body.shareSlug}`);
     expect(unauthReport.status).toBe(403);
+
+    const unauthSarif = await request(server).get(`/api/scans/${privScan.body.shareSlug}/sarif`);
+    expect(unauthSarif.status).toBe(403);
 
     const ownerReport = await request(server)
       .get(`/api/scans/${privScan.body.shareSlug}`)
       .set('Authorization', freeAuth);
     expect(ownerReport.status).toBe(200);
+
+    const ownerSarif = await request(server)
+      .get(`/api/scans/${privScan.body.shareSlug}/sarif`)
+      .set('Authorization', freeAuth);
+    expect(ownerSarif.status).toBe(200);
+    expect(ownerSarif.body.version).toBe('2.1.0');
   });
 });

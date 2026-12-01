@@ -45,6 +45,17 @@ export enum SubscriptionStatus {
 }
 
 export type LaunchGrade = 'A' | 'B' | 'C' | 'D' | 'F';
+export type ShipVerdict = 'READY' | 'NEEDS_WORK' | 'NOT_READY';
+export type ConfidenceLevel = 'high' | 'medium' | 'low';
+export type CategoryStatus = 'assessed' | 'unassessed';
+
+export interface CategoryScoreEntry {
+  category: IssueCategory;
+  score: number | null;
+  status: CategoryStatus;
+  findingsCount: number;
+  blockerCount: number;
+}
 
 export interface PlanDefinition {
   tier: PlanTier;
@@ -86,10 +97,19 @@ export interface ScreenshotEvidence {
 }
 
 export interface ScanSummary {
+  verdict?: ShipVerdict;
+  blockerCount?: number;
   criticalCount: number;
   warningCount: number;
   infoCount: number;
   passedChecks: string[];
+  detectedStack?: string[];
+  categoryScores?: CategoryScoreEntry[];
+  assessmentCoverage?: {
+    assessedCategories: number;
+    totalCategories: number;
+    unassessedCategories: IssueCategory[];
+  };
   screenshots?: ScreenshotEvidence[];
 }
 
