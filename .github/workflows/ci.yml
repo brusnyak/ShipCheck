@@ -36,10 +36,7 @@ jobs:
           cache: "npm"
 
       - name: Install dependencies
-        run: npm ci || npm install
-
-      - name: TypeScript typecheck
-        run: npm run lint
+        run: npm ci
 
       - name: Generate Prisma client and push schema
         env:
@@ -47,6 +44,9 @@ jobs:
         run: |
           npm run prisma:generate
           npm run prisma:push
+
+      - name: TypeScript typecheck
+        run: npm run lint
 
       - name: Run Vitest unit & integration suite
         env:
