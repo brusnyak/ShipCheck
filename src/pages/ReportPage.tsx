@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
@@ -10,19 +11,33 @@ import {
   ChevronUp,
   Copy,
   Download,
+  FileCode2,
   FileText,
+  Film,
+  GitCompare,
+  HelpCircle,
   Info,
+  Link2,
   Lock,
   RefreshCw,
+  ShieldCheck,
   X,
 } from 'lucide-react';
+import type { AuditDomain, AuditReport, Finding } from '../../shared/auditCore';
 import { ScoreGauge } from '../components/ScoreGauge';
 import { useAuth } from '../context/AuthContext';
-import { createScan, fetchScanReport } from '../lib/api';
+import {
+  createScan,
+  fetchAuditReport,
+  fetchScanDiff,
+  fetchScanReport,
+  recheckAudit,
+} from '../lib/api';
 import { fetchScanReportFromFirestore, persistScanReportToFirestore } from '../lib/firestoreRepo';
 import type {
   IssueCategory,
   IssueSeverity,
+  ScanDiffResult,
   ScanIssue,
   ScanProgressEvent,
   ScanRun,
@@ -50,7 +65,13 @@ const TIMELINE_STEPS = [
   { key: 'scoring', label: 'Compute readiness score & grade' },
 ];
 
-function buildMarkdownReport(scan: ScanRun): string {
+function formatBytesKb(kb: number): string {
+  if (!Number.isFinite(kb)) return '—';
+  if (kb >= 1024) return `${(kb / 1024).toFixed(2)} MB`;
+  return `${kb.toFixed(0)} KB`;
+}
+
+function buildMarkdownReport(scan: ScanRun, diff?: ScanDiffResult | null): string {
   const issues = scan.issues ?? [];
   const summary = scan.summary ?? {
     criticalCount: 0,
@@ -59,19 +80,91 @@ function buildMarkdownReport(scan: ScanRun): string {
     passedChecks: [],
   };
 
+  const auditReport = summary && 'auditReport' in summary ? summary.auditReport : undefined;
+  const primaryDomain = auditReport?.domains?.[0];
+  const isWebsiteReport = !primaryDomain || primaryDomain === 'website';
+  const auditModeLabel =
+    primaryDomain === 'business'
+      ? 'Business Audit'
+      : primaryDomain === 'automation'
+        ? 'Automation Audit'
+        : primaryDomain === 'launch'
+          ? 'Complete Launch Audit'
+          : primaryDomain === 'development'
+            ? 'Development Audit'
+            : scan.scanMode === 'PLAYWRIGHT'
+              ? 'Full Browser Audit'
+              : 'Fast HTTP Audit';
+  const verdictText =
+    (summary && 'verdict' in summary ? summary.verdict : undefined) ??
+    (summary.criticalCount > 0 || (scan.score ?? 0) < 60 ? 'NOT_READY' : 'READY');
+
   const lines: string[] = [
     `# ShipCheck Launch Audit Report`,
     ``,
     `- **Target:** ${scan.targetUrl}`,
-    `- **Launch Readiness Score:** ${scan.score ?? 0}/100 (Grade ${scan.grade ?? 'F'})`,
-    `- **Audit Mode:** ${scan.scanMode === 'PLAYWRIGHT' ? 'Full Browser Audit' : 'Fast HTTP Audit'}`,
+    `- **Verdict:** ${verdictText}`,
+    ...(isWebsiteReport
+      ? [`- **Launch Readiness Score:** ${scan.score ?? 0}/100 (Grade ${scan.grade ?? 'F'})`]
+      : []),
+    `- **Audit Mode:** ${auditModeLabel}`,
     `- **Pages Audited:** ${scan.pagesScanned}`,
     `- **Duration:** ${scan.durationMs ?? 0}ms`,
     `- **Findings:** ${summary.criticalCount} Critical, ${summary.warningCount} Warning, ${summary.infoCount} Info`,
     ``,
   ];
 
-  if (issues.length === 0) {
+  if (summary.webVitals) {
+    lines.push(
+      '## Web Vitals & Performance',
+      `- **LCP:** ${summary.webVitals.lcpMs !== null ? `${Math.round(summary.webVitals.lcpMs)}ms` : '—'}`,
+      `- **TTFB:** ${summary.webVitals.ttfbMs !== null ? `${Math.round(summary.webVitals.ttfbMs)}ms` : '—'}`,
+      `- **FCP:** ${summary.webVitals.fcpMs !== null ? `${Math.round(summary.webVitals.fcpMs)}ms` : '—'}`,
+      `- **CLS:** ${summary.webVitals.cls !== null ? summary.webVitals.cls.toFixed(3) : '—'}`,
+      `- **JS Payload:** ${formatBytesKb(summary.webVitals.jsPayloadKb)} · **DOM Nodes:** ${summary.webVitals.domNodes}`,
+      ''
+    );
+  }
+
+  if (summary.mediaSummary) {
+    lines.push(
+      '## Video, Audio & Stream Media Health',
+      `- **Videos:** ${summary.mediaSummary.videoCount} · **Audio:** ${summary.mediaSummary.audioCount} · **Streams:** ${summary.mediaSummary.streamCount} · **Broken:** ${summary.mediaSummary.brokenCount}`,
+      ''
+    );
+  }
+
+  if (diff) {
+    lines.push(
+      `## Regression Diff (vs #${diff.baselineSlug})`,
+      ...(isWebsiteReport && diff.scoreDelta !== null
+        ? [`- **Score Delta:** ${diff.scoreDelta >= 0 ? `+${diff.scoreDelta}` : diff.scoreDelta}`]
+        : []),
+      `- **New Findings:** ${diff.newFindings.length} · **Resolved:** ${diff.resolvedFindings.length} · **Unchanged:** ${diff.unchangedCount}`,
+      ''
+    );
+  }
+
+  if (auditReport?.limitations?.length) {
+    lines.push('## Limitations', ...auditReport.limitations.map((item) => `- ${item}`), '');
+  }
+
+  if (!isWebsiteReport && auditReport?.findings) {
+    if (auditReport.findings.length === 0) {
+      lines.push('## Findings', '', 'No domain findings recorded.');
+    } else {
+      lines.push('## Findings', '');
+      auditReport.findings.forEach((f, idx) => {
+        lines.push(
+          `### ${idx + 1}. [${f.severity.toUpperCase()}] (${f.domain} · ${f.ruleId}) ${f.title}`,
+          `- **Blocker:** ${f.blocker ? 'Yes' : 'No'} · **Confidence:** ${f.confidence}`,
+          `- **Details:** ${f.description}`,
+          `- **Remediation:** ${f.remediation}`,
+          ''
+        );
+      });
+    }
+  } else if (issues.length === 0) {
     lines.push('## Findings', '', 'No issues detected. All audited checks passed.');
   } else {
     lines.push('## Findings', '');
@@ -97,10 +190,17 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
   const [progress, setProgress] = useState<ScanProgressEvent | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | IssueCategory>('ALL');
   const [severityFilter, setSeverityFilter] = useState<'ALL' | IssueSeverity>('ALL');
+  const [domainFilter, setDomainFilter] = useState<'ALL' | AuditDomain>('ALL');
+  const [domainSevFilter, setDomainSevFilter] = useState<'ALL' | 'HIGH_CRIT' | 'MEDIUM_LOW' | 'INFO'>('ALL');
   const [expandedIssueIds, setExpandedIssueIds] = useState<Set<string>>(new Set());
   const [copiedMarkdown, setCopiedMarkdown] = useState(false);
+  const [copiedAuditJson, setCopiedAuditJson] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [rerunning, setRerunning] = useState(false);
+  const [auditReport, setAuditReport] = useState<AuditReport | null>(null);
+  const [scanDiff, setScanDiff] = useState<ScanDiffResult | null>(null);
+  const [showDiffDetails, setShowDiffDetails] = useState(false);
+  const [showAllEvidence, setShowAllEvidence] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<{ label: string; viewport: string; pageUrl: string; dataUrl: string } | null>(null);
   const syncedToFirestoreRef = useRef<string | null>(null);
 
@@ -110,12 +210,19 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
       const data = await fetchScanReport(slug, token);
       setScan(data);
       setLoadError(null);
+      if (data.summary?.auditReport) {
+        setAuditReport(data.summary.auditReport);
+      } else if (data.status === 'COMPLETED') {
+        const fetchedReport = await fetchAuditReport(data.shareSlug, token).catch(() => null);
+        setAuditReport(fetchedReport);
+      }
       return data;
     } catch (err) {
       try {
         const fsReport = await fetchScanReportFromFirestore(slug);
         if (fsReport) {
           setScan(fsReport);
+          setAuditReport(fsReport.summary?.auditReport ?? null);
           setLoadError(null);
           return fsReport;
         }
@@ -132,9 +239,31 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
   useEffect(() => {
     setLoading(true);
     setScan(null);
+    setAuditReport(null);
+    setScanDiff(null);
+    setShowDiffDetails(false);
     setProgress(null);
     void loadScan();
   }, [loadScan]);
+
+  useEffect(() => {
+    if (!scan || scan.status !== 'COMPLETED') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const token = user ? (await getFreshToken()) || idToken : idToken;
+        const res = await fetchScanDiff(scan.shareSlug, { idToken: token });
+        if (!cancelled) {
+          setScanDiff(res.diff ?? null);
+        }
+      } catch {
+        if (!cancelled) setScanDiff(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [scan?.shareSlug, scan?.status, user, idToken, getFreshToken]);
 
   useEffect(() => {
     if (!scan || (scan.status !== 'QUEUED' && scan.status !== 'RUNNING')) {
@@ -227,9 +356,17 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
 
   const handleCopyMarkdown = async () => {
     if (!scan) return;
-    await navigator.clipboard.writeText(buildMarkdownReport(scan));
+    await navigator.clipboard.writeText(buildMarkdownReport(scan, scanDiff));
     setCopiedMarkdown(true);
     setTimeout(() => setCopiedMarkdown(false), 2000);
+  };
+
+  const handleCopyAuditJson = async () => {
+    const payload = auditReport ?? scan?.summary?.auditReport;
+    if (!payload) return;
+    await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+    setCopiedAuditJson(true);
+    setTimeout(() => setCopiedAuditJson(false), 2000);
   };
 
   const handleCopyLink = async () => {
@@ -265,14 +402,22 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
     if (!scan) return;
     setRerunning(true);
     try {
-      const isDemo = scan.targetUrl.includes('/api/demo/broken-target');
       const token = user ? (await getFreshToken()) || idToken : idToken;
-      const res = await createScan(scan.targetUrl, {
-        isDemo,
-        isPublic: scan.isPublic,
-        idToken: token,
-      });
-      onNavigate(`/reports/${res.shareSlug}`);
+      try {
+        const res = await recheckAudit(scan.shareSlug, token);
+        onNavigate(`/reports/${res.shareSlug}`);
+        return;
+      } catch {
+        const isDemo =
+          scan.targetUrl.includes('/api/demo/broken-target') ||
+          scan.targetUrl.includes('/api/demo/broken-media');
+        const res = await createScan(scan.targetUrl, {
+          isDemo,
+          isPublic: scan.isPublic,
+          idToken: token,
+        });
+        onNavigate(`/reports/${res.shareSlug}`);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to re-run audit.');
     } finally {
@@ -442,43 +587,88 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
       )}
 
       {/* Completed Scorecard */}
-      {scan.status === 'COMPLETED' && (
+      {scan.status === 'COMPLETED' && (() => {
+        const effectiveReport = auditReport ?? scan.summary?.auditReport ?? null;
+        const primaryDomain = effectiveReport?.domains?.[0];
+        const isWebsiteReport = !primaryDomain || primaryDomain === 'website';
+        const checksPassed = effectiveReport
+          ? effectiveReport.checks.filter((c) => c.status === 'passed').length
+          : 0;
+        const totalChecks = effectiveReport ? effectiveReport.checks.length : 0;
+
+        const verdict =
+          scan.summary?.verdict ??
+          ((scan.summary?.criticalCount ?? 0) > 0 || (scan.score ?? 0) < 60
+            ? 'NOT_READY'
+            : (scan.score ?? 0) < 85
+              ? 'NEEDS_WORK'
+              : 'UNVERIFIED');
+        const blockers = scan.summary?.blockerCount ?? scan.summary?.criticalCount ?? 0;
+        const unassessedCount =
+          scan.summary?.assessmentCoverage?.unassessedCategories?.length ?? 0;
+
+        const verdictBannerColor =
+          verdict === 'READY'
+            ? 'border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-300'
+            : verdict === 'NOT_READY'
+              ? 'border-rose-500/40 bg-rose-50/70 dark:bg-rose-950/20 text-rose-800 dark:text-rose-300'
+              : 'border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/20 text-amber-800 dark:text-amber-300';
+
+        const verdictTitle =
+          verdict === 'READY'
+            ? 'READY TO SHIP'
+            : verdict === 'NEEDS_WORK'
+              ? 'NEEDS WORK'
+              : verdict === 'UNVERIFIED'
+                ? 'UNVERIFIED'
+                : 'BLOCKED';
+
+        return (
         <>
           <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/80 p-6 sm:p-8 space-y-6">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-              <ScoreGauge score={scan.score ?? 0} grade={scan.grade ?? 'F'} />
+              {isWebsiteReport ? (
+                <ScoreGauge score={scan.score ?? 0} grade={scan.grade ?? 'F'} />
+              ) : (
+                <div className={`rounded-xl border px-5 py-4 min-w-[190px] space-y-1 shrink-0 ${verdictBannerColor}`}>
+                  <div className="text-[11px] font-mono uppercase tracking-wider opacity-80">
+                    {primaryDomain === 'business'
+                      ? 'Commercial Gate'
+                      : primaryDomain === 'automation'
+                        ? 'Safety Gate'
+                        : primaryDomain === 'launch'
+                          ? 'Cross-Domain Gate'
+                          : 'Code Gate'}
+                  </div>
+                  <div className="text-xl font-bold font-mono tracking-tight">
+                    {verdictTitle}
+                  </div>
+                  <div className="text-xs font-mono tabular-nums opacity-90">
+                    {totalChecks > 0 ? `${checksPassed}/${totalChecks} checks passed` : 'Evidence audit'}
+                  </div>
+                </div>
+              )}
 
               <div className="flex-1 min-w-0 space-y-2">
                 <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                  {(() => {
-                    const verdict =
-                      scan.summary?.verdict ??
-                      ((scan.summary?.criticalCount ?? 0) > 0 || (scan.score ?? 0) < 60
-                        ? 'NOT_READY'
-                        : (scan.score ?? 0) < 85
-                          ? 'NEEDS_WORK'
-                          : 'READY');
-                    const blockers = scan.summary?.blockerCount ?? scan.summary?.criticalCount ?? 0;
-                    if (verdict === 'READY') {
-                      return (
-                        <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                          READY TO SHIP
-                        </span>
-                      );
-                    }
-                    if (verdict === 'NEEDS_WORK') {
-                      return (
-                        <span className="font-mono font-bold text-amber-700 dark:text-amber-400">
-                          NEEDS WORK
-                        </span>
-                      );
-                    }
-                    return (
-                      <span className="font-mono font-bold text-rose-700 dark:text-rose-400">
-                        NOT READY{blockers > 0 ? ` · ${blockers} blocking` : ''}
-                      </span>
-                    );
-                  })()}
+                  {verdict === 'READY' ? (
+                    <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                      READY TO SHIP
+                    </span>
+                  ) : verdict === 'NEEDS_WORK' ? (
+                    <span className="font-mono font-bold text-amber-700 dark:text-amber-400">
+                      NEEDS WORK
+                    </span>
+                  ) : verdict === 'UNVERIFIED' ? (
+                    <span className="font-mono font-bold text-amber-700 dark:text-amber-400">
+                      UNVERIFIED
+                      {unassessedCount > 0 ? ` · ${unassessedCount} unassessed checks` : ' · incomplete evidence'}
+                    </span>
+                  ) : (
+                    <span className="font-mono font-bold text-rose-700 dark:text-rose-400">
+                      BLOCKED{blockers > 0 ? ` · ${blockers} blocking` : ''}
+                    </span>
+                  )}
                   {scan.summary?.detectedStack && scan.summary.detectedStack.length > 0 && (
                     <>
                       <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
@@ -494,17 +684,31 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                 </h1>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
                   <span className="font-medium text-zinc-800 dark:text-zinc-200">
-                    {scan.scanMode === 'PLAYWRIGHT' ? 'Full Browser Audit' : 'Fast HTTP Audit'}
+                    {primaryDomain === 'business'
+                      ? 'Business Audit'
+                      : primaryDomain === 'automation'
+                        ? 'Automation Audit'
+                        : primaryDomain === 'launch'
+                          ? 'Complete Launch Audit'
+                          : primaryDomain === 'development'
+                            ? 'Development CLI Audit'
+                            : scan.scanMode === 'PLAYWRIGHT'
+                              ? 'Full Browser Audit'
+                              : 'Fast HTTP Audit'}
                   </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{scan.pagesScanned} pages audited</span>
+                  {isWebsiteReport && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">{scan.pagesScanned} pages audited</span>
+                    </>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">
                     {scan.durationMs ? `${(scan.durationMs / 1000).toFixed(2)}s` : '—'}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>{scan.triggerType === 'WEBHOOK' ? 'Deploy Webhook' : 'Manual Scan'}</span>
-                  {scan.summary?.assessmentCoverage && (
+                  {isWebsiteReport && scan.summary?.assessmentCoverage && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">
@@ -542,6 +746,25 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                   <Download className="w-3.5 h-3.5" />
                   Export SARIF
                 </button>
+                {effectiveReport && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAuditJson()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {copiedAuditJson ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        Copied Audit JSON
+                      </>
+                    ) : (
+                      <>
+                        <FileCode2 className="w-3.5 h-3.5" />
+                        Copy Audit JSON
+                      </>
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleCopyLink()}
@@ -566,13 +789,13 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  {rerunning ? 'Re-running...' : 'Re-run'}
+                  {rerunning ? 'Re-running...' : 'Recheck'}
                 </button>
               </div>
             </div>
 
-            {/* Category Breakdown Bars (when present) */}
-            {scan.summary?.categoryScores && scan.summary.categoryScores.length > 0 && (
+            {/* Category Breakdown Bars (Website audits only) */}
+            {isWebsiteReport && scan.summary?.categoryScores && scan.summary.categoryScores.length > 0 && (
               <div className="pt-5 border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-3">
                 {scan.summary.categoryScores.map((cat) => {
                   const catScore = cat.score ?? 0;
@@ -662,6 +885,527 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
             </div>
           </section>
 
+          {/* Regression Diff vs Previous Completed Run */}
+          {scanDiff && (
+            <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-900 dark:text-zinc-100">
+                    <GitCompare className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    Regression Diff vs #{scanDiff.baselineSlug}
+                  </span>
+                  {isWebsiteReport && scanDiff.scoreDelta !== null && (
+                    <>
+                      <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
+                      <span
+                        className={`font-mono font-semibold tabular-nums ${
+                          scanDiff.scoreDelta > 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : scanDiff.scoreDelta < 0
+                              ? 'text-rose-700 dark:text-rose-400'
+                              : 'text-zinc-600 dark:text-zinc-400'
+                        }`}
+                      >
+                        Score {scanDiff.scoreDelta >= 0 ? `+${scanDiff.scoreDelta}` : scanDiff.scoreDelta}
+                      </span>
+                    </>
+                  )}
+                  {scanDiff.verdictChanged && (
+                    <>
+                      <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
+                      <span className="font-mono text-zinc-700 dark:text-zinc-300">
+                        {scanDiff.previousVerdict ?? '—'} → {scanDiff.currentVerdict ?? '—'}
+                      </span>
+                    </>
+                  )}
+                  <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
+                  <span className="font-mono tabular-nums text-rose-700 dark:text-rose-400">
+                    +{scanDiff.newFindings.length} new
+                  </span>
+                  <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
+                  <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                    -{scanDiff.resolvedFindings.length} resolved
+                  </span>
+                  <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
+                  <span className="font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                    {scanDiff.unchangedCount} unchanged
+                  </span>
+                  {scanDiff.vitalsDelta?.lcpDeltaMs !== null &&
+                    scanDiff.vitalsDelta?.lcpDeltaMs !== undefined && (
+                      <>
+                        <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
+                        <span className="font-mono tabular-nums text-zinc-600 dark:text-zinc-300">
+                          LCP {scanDiff.vitalsDelta.lcpDeltaMs > 0 ? '+' : ''}
+                          {Math.round(scanDiff.vitalsDelta.lcpDeltaMs)}ms
+                        </span>
+                      </>
+                    )}
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  {(scanDiff.newFindings.length > 0 || scanDiff.resolvedFindings.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDiffDetails((v) => !v)}
+                      className="text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {showDiffDetails ? 'Hide delta details' : 'Inspect delta'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(`/reports/${scanDiff.baselineSlug}`)}
+                    className="px-3 py-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Open Baseline #{scanDiff.baselineSlug}
+                  </button>
+                </div>
+              </div>
+
+              {showDiffDetails && (
+                <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
+                  <div className="space-y-2">
+                    <div className="font-semibold text-rose-700 dark:text-rose-400">
+                      New Findings ({scanDiff.newFindings.length})
+                    </div>
+                    {scanDiff.newFindings.length === 0 ? (
+                      <p className="text-zinc-500 dark:text-zinc-400">No newly introduced defects.</p>
+                    ) : (
+                      <ul className="space-y-1.5">
+                        {scanDiff.newFindings.slice(0, 8).map((item, idx) => (
+                          <li key={idx} className="text-zinc-700 dark:text-zinc-300 font-mono">
+                            [{item.severity}] {item.title}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  <div className="space-y-2">
+                    <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                      Resolved Findings ({scanDiff.resolvedFindings.length})
+                    </div>
+                    {scanDiff.resolvedFindings.length === 0 ? (
+                      <p className="text-zinc-500 dark:text-zinc-400">No findings cleared since baseline.</p>
+                    ) : (
+                      <ul className="space-y-1.5">
+                        {scanDiff.resolvedFindings.slice(0, 8).map((item, idx) => (
+                          <li key={idx} className="text-zinc-700 dark:text-zinc-300 font-mono line-through opacity-80">
+                            [{item.severity}] {item.title}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Web Vitals & Performance Telemetry */}
+          {scan.summary?.webVitals && (() => {
+            const v = scan.summary.webVitals;
+            const lcpCls =
+              v.lcpMs === null
+                ? 'text-zinc-500 dark:text-zinc-400'
+                : v.lcpMs <= 2500
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : v.lcpMs <= 4000
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-rose-700 dark:text-rose-400';
+            const clsCls =
+              v.cls === null
+                ? 'text-zinc-500 dark:text-zinc-400'
+                : v.cls <= 0.1
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : v.cls <= 0.25
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-rose-700 dark:text-rose-400';
+            return (
+              <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-6 sm:p-8 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                      Core Web Vitals &amp; Payload Telemetry
+                    </h2>
+                  </div>
+                  <span className="text-xs font-mono text-zinc-500 dark:text-zinc-400 tabular-nums">
+                    {v.domNodes} DOM nodes · {v.uncompressedAssetsCount} uncompressed &gt;50KB
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-3">
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">LCP</div>
+                    <div className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${lcpCls}`}>
+                      {v.lcpMs !== null ? `${Math.round(v.lcpMs)}ms` : '—'}
+                    </div>
+                  </div>
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-3">
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">TTFB</div>
+                    <div className="text-lg font-bold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-0.5">
+                      {v.ttfbMs !== null ? `${Math.round(v.ttfbMs)}ms` : '—'}
+                    </div>
+                  </div>
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-3">
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">FCP</div>
+                    <div className="text-lg font-bold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-0.5">
+                      {v.fcpMs !== null ? `${Math.round(v.fcpMs)}ms` : '—'}
+                    </div>
+                  </div>
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-3">
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">CLS</div>
+                    <div className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${clsCls}`}>
+                      {v.cls !== null ? v.cls.toFixed(3) : '—'}
+                    </div>
+                  </div>
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-3">
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">JS Payload</div>
+                    <div className="text-lg font-bold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-0.5">
+                      {formatBytesKb(v.jsPayloadKb)}
+                    </div>
+                  </div>
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-3">
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">Total Transfer</div>
+                    <div className="text-lg font-bold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-0.5">
+                      {formatBytesKb(v.totalTransferKb)}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
+
+          {/* Video, Audio & Stream Media Health */}
+          {scan.summary?.mediaSummary && (() => {
+            const media = scan.summary.mediaSummary;
+            return (
+              <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-6 sm:p-8 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Film className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                      Video, Audio &amp; Stream Health
+                    </h2>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-zinc-600 dark:text-zinc-400">
+                    <span>{media.videoCount} video</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{media.audioCount} audio</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{media.streamCount} streams</span>
+                    <span aria-hidden="true">·</span>
+                    <span className={media.brokenCount > 0 ? 'text-rose-700 dark:text-rose-400 font-semibold' : 'text-emerald-700 dark:text-emerald-400'}>
+                      {media.brokenCount} broken
+                    </span>
+                    {media.autoplayBlockedRiskCount > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-amber-700 dark:text-amber-400">
+                          {media.autoplayBlockedRiskCount} autoplay risk
+                        </span>
+                      </>
+                    )}
+                    {media.missingCaptionsCount > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-amber-700 dark:text-amber-400">
+                          {media.missingCaptionsCount} missing captions
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {media.items.length === 0 ? (
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    No &lt;video&gt;, &lt;audio&gt;, or HLS/DASH stream sources detected on the audited pages.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto rounded-lg border border-zinc-200 dark:border-zinc-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-zinc-50 dark:bg-zinc-950 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400 font-medium">
+                        <tr>
+                          <th className="py-2.5 px-3">Type</th>
+                          <th className="py-2.5 px-3">Source URL</th>
+                          <th className="py-2.5 px-3 text-right">HTTP</th>
+                          <th className="py-2.5 px-3">CORS / Range</th>
+                          <th className="py-2.5 px-3">State</th>
+                          <th className="py-2.5 px-3 text-right">Dimensions</th>
+                          <th className="py-2.5 px-3">Diagnostics</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800 font-mono">
+                        {media.items.map((item, idx) => (
+                          <tr key={`${item.src}-${idx}`} className="bg-white dark:bg-zinc-900/40">
+                            <td className="py-2.5 px-3 text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                              {item.kind}
+                            </td>
+                            <td className="py-2.5 px-3 max-w-xs truncate text-zinc-600 dark:text-zinc-300" title={item.src}>
+                              {item.src}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right tabular-nums whitespace-nowrap ${
+                              item.status !== null && item.status >= 200 && item.status < 400
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-rose-700 dark:text-rose-400 font-semibold'
+                            }`}>
+                              {item.status ?? 'ERR'}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-zinc-600 dark:text-zinc-400">
+                              {item.corsAllowed === false ? 'CORS blocked' : item.corsAllowed === true ? 'CORS ok' : 'same-origin'}
+                              {' · '}
+                              {item.acceptRanges ? 'Range' : 'No range'}
+                            </td>
+                            <td className={`py-2.5 px-3 whitespace-nowrap ${
+                              item.playable ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'
+                            }`}>
+                              {item.playable ? 'Playable' : 'Unplayable'}
+                            </td>
+                            <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap text-zinc-600 dark:text-zinc-400">
+                              {item.videoWidth && item.videoHeight
+                                ? `${item.videoWidth}×${item.videoHeight}`
+                                : '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-sans text-zinc-700 dark:text-zinc-300">
+                              {item.warnings.length > 0 ? item.warnings.join('; ') : 'Nominal'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            );
+          })()}
+
+          {/* Crawl Links, Accessibility & Ephemeral Auth Summary */}
+          {(scan.summary?.linkSummary ||
+            scan.summary?.a11ySummary ||
+            (scan.summary?.authHeaderNamesUsed && scan.summary.authHeaderNamesUsed.length > 0)) && (
+            <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-6 sm:p-8 space-y-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                {scan.summary?.linkSummary && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      <Link2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      Links &amp; Crawl Hygiene
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-zinc-600 dark:text-zinc-400">
+                      <span>{scan.summary.linkSummary.checkedCount} checked</span>
+                      <span aria-hidden="true">·</span>
+                      <span className={scan.summary.linkSummary.brokenCount > 0 ? 'text-rose-700 dark:text-rose-400 font-semibold' : 'text-emerald-700 dark:text-emerald-400'}>
+                        {scan.summary.linkSummary.brokenCount} broken
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        robots.txt: {scan.summary.linkSummary.hasRobotsTxt === null ? '—' : scan.summary.linkSummary.hasRobotsTxt ? 'present' : 'missing'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        sitemap.xml: {scan.summary.linkSummary.hasSitemapXml === null ? '—' : scan.summary.linkSummary.hasSitemapXml ? 'present' : 'missing'}
+                      </span>
+                    </div>
+                    {scan.summary.linkSummary.brokenLinks.length > 0 && (
+                      <ul className="space-y-1 text-xs font-mono text-rose-700 dark:text-rose-400 pt-1">
+                        {scan.summary.linkSummary.brokenLinks.slice(0, 6).map((lnk, idx) => (
+                          <li key={idx} className="truncate">
+                            [{lnk.status ?? 'ERR'}] {lnk.url}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {scan.summary?.a11ySummary && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      Accessibility Semantics
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums text-zinc-600 dark:text-zinc-400">
+                      <span>Missing alt: {scan.summary.a11ySummary.missingAltCount}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Unlabeled controls: {scan.summary.a11ySummary.unlabeledControlsCount}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Missing form labels: {scan.summary.a11ySummary.missingFormLabelsCount}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Main landmark: {scan.summary.a11ySummary.missingMainLandmark ? 'missing' : 'present'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Heading skips: {scan.summary.a11ySummary.headingSkipsCount}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {scan.summary?.authHeaderNamesUsed && scan.summary.authHeaderNamesUsed.length > 0 && (
+                <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500 dark:text-zinc-400 font-mono">
+                  Ephemeral staging headers used in memory only (not persisted):{' '}
+                  {scan.summary.authHeaderNamesUsed.join(', ')}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Evidence-Backed Verification Ledger (AuditReport v1.0.0) */}
+          {(auditReport ?? scan.summary?.auditReport) && (() => {
+            const report = (auditReport ?? scan.summary?.auditReport)!;
+            const visibleEvidence = showAllEvidence ? report.evidence : report.evidence.slice(0, 6);
+            return (
+              <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-6 sm:p-8 space-y-6">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                      Verification Ledger
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-zinc-500 dark:text-zinc-400">
+                      <span>schema v{report.schemaVersion}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>policy {report.policyVersion}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{report.targetFingerprint}</span>
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono font-semibold text-zinc-700 dark:text-zinc-300 tabular-nums">
+                    {report.checks.filter((c) => c.status === 'passed').length}/{report.checks.length} checks passed · {report.evidence.length} evidence
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {report.checks.map((check) => {
+                    const statusStyle =
+                      check.status === 'passed'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : check.status === 'failed'
+                          ? 'text-rose-700 dark:text-rose-400'
+                          : 'text-amber-700 dark:text-amber-400';
+                    const StatusIcon =
+                      check.status === 'passed'
+                        ? CheckCircle2
+                        : check.status === 'failed'
+                          ? AlertCircle
+                          : HelpCircle;
+                    return (
+                      <div
+                        key={check.id}
+                        className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60 p-3.5 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-mono text-zinc-800 dark:text-zinc-200 truncate">
+                            {check.id}
+                          </span>
+                          <span className={`inline-flex items-center gap-1 font-mono font-semibold shrink-0 ${statusStyle}`}>
+                            <StatusIcon className="w-3.5 h-3.5" />
+                            {check.status}
+                          </span>
+                        </div>
+                        {check.title && (
+                          <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                            {check.title}
+                          </p>
+                        )}
+                        <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-500">
+                          {check.required ? 'required' : 'optional'} · {check.evidenceIds.length} evidence
+                        </div>
+                        {check.reason && (
+                          <p className="text-xs text-amber-700 dark:text-amber-400">
+                            {check.reason}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {(report.limitations.length > 0 || report.assumptions.length > 0) && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-zinc-200 dark:border-zinc-800">
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                        Limitations
+                      </p>
+                      {report.limitations.length === 0 ? (
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                          Full browser checks executed within page cap.
+                        </p>
+                      ) : (
+                        <ul className="space-y-1.5 text-xs text-zinc-700 dark:text-zinc-300">
+                          {report.limitations.map((item) => (
+                            <li key={item} className="flex items-start gap-2">
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                              <span>{item}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                        Assumptions
+                      </p>
+                      <ul className="space-y-1.5 text-xs text-zinc-700 dark:text-zinc-300">
+                        {report.assumptions.map((item) => (
+                          <li key={item} className="flex items-start gap-2">
+                            <Info className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                )}
+
+                {report.evidence.length > 0 && (
+                  <div className="space-y-3 pt-4 border-t border-zinc-200 dark:border-zinc-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                        Evidence Provenance ({report.evidence.length})
+                      </p>
+                      {report.evidence.length > 6 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAllEvidence((v) => !v)}
+                          className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                        >
+                          {showAllEvidence ? 'Show fewer' : `Show all ${report.evidence.length}`}
+                        </button>
+                      )}
+                    </div>
+                    <div className="divide-y divide-zinc-200 dark:divide-zinc-800 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60">
+                      {visibleEvidence.map((ev) => (
+                        <div key={ev.id} className="px-3.5 py-2.5 text-xs space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2 font-mono">
+                              <span className="font-semibold text-zinc-800 dark:text-zinc-200">{ev.id}</span>
+                              <span className="text-zinc-400">·</span>
+                              <span className="text-zinc-600 dark:text-zinc-400">{ev.kind}</span>
+                              <span className="text-zinc-400">·</span>
+                              <span className="text-zinc-600 dark:text-zinc-400">{ev.source}</span>
+                            </div>
+                            <span className="font-mono text-zinc-500 dark:text-zinc-400">
+                              confidence {ev.confidence}
+                              {ev.artifactHash ? ` · #${ev.artifactHash}` : ''}
+                            </span>
+                          </div>
+                          {ev.locator && (
+                            <p className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                              {ev.locator}
+                            </p>
+                          )}
+                          {ev.excerpt && (
+                            <p className="text-zinc-700 dark:text-zinc-300 truncate">
+                              {ev.excerpt}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          })()}
+
           {/* Visual Screenshot Evidence */}
           {scan.summary?.screenshots && scan.summary.screenshots.length > 0 && (
             <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-6 sm:p-8 space-y-5">
@@ -716,176 +1460,373 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
             </section>
           )}
 
-          {/* Interactive Filters & Expandable Issues */}
-          <section className="space-y-4">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
-                {(Object.keys(CATEGORY_LABELS) as Array<'ALL' | IssueCategory>).map((cat) => {
-                  const active = categoryFilter === cat;
-                  return (
+          {/* Interactive Filters & Expandable Issues (Domain-Native vs Website) */}
+          {!isWebsiteReport && effectiveReport ? (() => {
+            const evidenceMap = new Map(effectiveReport.evidence.map((ev) => [ev.id, ev]));
+            const filteredDomainFindings = effectiveReport.findings.filter((f: Finding) => {
+              if (domainFilter !== 'ALL' && f.domain !== domainFilter) return false;
+              if (domainSevFilter === 'HIGH_CRIT' && f.severity !== 'critical' && f.severity !== 'high') {
+                return false;
+              }
+              if (domainSevFilter === 'MEDIUM_LOW' && f.severity !== 'medium' && f.severity !== 'low') {
+                return false;
+              }
+              if (domainSevFilter === 'INFO' && f.severity !== 'info') return false;
+              return true;
+            });
+
+            return (
+              <section className="space-y-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  {primaryDomain === 'launch' ? (
+                    <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                      {(
+                        [
+                          ['ALL', 'All Domains'],
+                          ['development', 'Development'],
+                          ['website', 'Website'],
+                          ['business', 'Business'],
+                          ['automation', 'Automation'],
+                        ] as Array<['ALL' | AuditDomain, string]>
+                      ).map(([dom, label]) => (
+                        <button
+                          key={dom}
+                          type="button"
+                          onClick={() => setDomainFilter(dom)}
+                          className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            domainFilter === dom
+                              ? 'bg-zinc-900 text-white dark:bg-zinc-800 dark:text-zinc-50'
+                              : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      Domain Findings ({effectiveReport.findings.length})
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 self-start">
+                    {(
+                      [
+                        ['ALL', 'All Severities'],
+                        ['HIGH_CRIT', 'Critical / High'],
+                        ['MEDIUM_LOW', 'Medium / Low'],
+                        ['INFO', 'Info'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setDomainSevFilter(key)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          domainSevFilter === key
+                            ? 'bg-zinc-900 text-white dark:bg-zinc-800 dark:text-zinc-50'
+                            : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredDomainFindings.length === 0 ? (
+                  <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/50 p-10 text-center space-y-2">
+                    <CheckCircle2 className="w-7 h-7 text-emerald-600 dark:text-emerald-400 mx-auto" />
+                    <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
+                      {effectiveReport.findings.length === 0
+                        ? verdict === 'UNVERIFIED'
+                          ? 'No defects flagged, but required checks remain unassessed (verdict: UNVERIFIED).'
+                          : 'Zero domain findings — ready to ship.'
+                        : 'No findings match the selected filters.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredDomainFindings.map((finding) => {
+                      const isExpanded = expandedIssueIds.has(finding.id);
+                      const isCrit = finding.severity === 'critical' || finding.severity === 'high';
+                      const isMed = finding.severity === 'medium' || finding.severity === 'low';
+                      const severityMeta = isCrit
+                        ? { label: finding.severity.toUpperCase(), cls: 'text-rose-700 dark:text-rose-400', Icon: AlertCircle }
+                        : isMed
+                          ? { label: finding.severity.toUpperCase(), cls: 'text-amber-700 dark:text-amber-400', Icon: AlertTriangle }
+                          : { label: 'INFO', cls: 'text-sky-700 dark:text-sky-400', Icon: Info };
+                      const SevIcon = severityMeta.Icon;
+                      const linkedEvidence = finding.evidenceIds
+                        .map((id) => evidenceMap.get(id))
+                        .filter((ev): ev is NonNullable<typeof ev> => Boolean(ev));
+
+                      return (
+                        <div
+                          key={finding.id}
+                          className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 overflow-hidden"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggleIssue(finding.id)}
+                            className="w-full text-left px-5 py-4 flex items-start justify-between gap-4 hover:bg-zinc-50 dark:hover:bg-zinc-800/30 transition-colors cursor-pointer"
+                          >
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <span className={`inline-flex items-center gap-1 font-semibold font-mono ${severityMeta.cls}`}>
+                                  <SevIcon className="w-3.5 h-3.5" />
+                                  {severityMeta.label}
+                                </span>
+                                <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                                <span className="text-zinc-700 dark:text-zinc-300 font-medium capitalize">
+                                  {finding.domain}
+                                </span>
+                                <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                                <span className="font-mono text-zinc-500 dark:text-zinc-400">
+                                  {finding.ruleId}
+                                </span>
+                                <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                                <span className="text-zinc-500 dark:text-zinc-400">
+                                  confidence {finding.confidence}
+                                </span>
+                                {finding.blocker && (
+                                  <>
+                                    <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                                    <span className="font-mono font-semibold text-rose-700 dark:text-rose-400">
+                                      blocker
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                              <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                                {finding.title}
+                              </h3>
+                              <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                                {finding.description}
+                              </p>
+                            </div>
+                            <span className="text-zinc-400 shrink-0 mt-1">
+                              {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                            </span>
+                          </button>
+
+                          {isExpanded && (
+                            <div className="px-5 pb-5 pt-3 border-t border-zinc-200 dark:border-zinc-800/80 space-y-4 bg-zinc-50 dark:bg-zinc-950/50">
+                              <div className="space-y-1">
+                                <h4 className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                                  How to Fix
+                                </h4>
+                                <p className="text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                                  {finding.remediation}
+                                </p>
+                              </div>
+
+                              {finding.verificationCriteria.length > 0 && (
+                                <div className="space-y-1">
+                                  <h4 className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                                    Verification Criteria
+                                  </h4>
+                                  <ul className="list-disc pl-5 space-y-1 text-xs text-zinc-700 dark:text-zinc-300">
+                                    {finding.verificationCriteria.map((criterion, idx) => (
+                                      <li key={idx}>{criterion}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+
+                              {linkedEvidence.length > 0 && (
+                                <div className="space-y-1.5">
+                                  <h4 className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                                    Linked Evidence
+                                  </h4>
+                                  <pre className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-3.5 text-xs font-mono text-zinc-800 dark:text-zinc-300 overflow-x-auto">
+                                    {JSON.stringify(linkedEvidence, null, 2)}
+                                  </pre>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          })() : (
+            <section className="space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                  {(Object.keys(CATEGORY_LABELS) as Array<'ALL' | IssueCategory>).map((cat) => {
+                    const active = categoryFilter === cat;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setCategoryFilter(cat)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          active
+                            ? 'bg-zinc-900 text-white dark:bg-zinc-800 dark:text-zinc-50'
+                            : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        {CATEGORY_LABELS[cat]}{' '}
+                        <span className="font-mono tabular-nums opacity-65 ml-1">
+                          {categoryCounts[cat]}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 self-start">
+                  {(['ALL', 'CRITICAL', 'WARNING', 'INFO'] as const).map((sev) => (
                     <button
-                      key={cat}
+                      key={sev}
                       type="button"
-                      onClick={() => setCategoryFilter(cat)}
+                      onClick={() => setSeverityFilter(sev)}
                       className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        active
+                        severityFilter === sev
                           ? 'bg-zinc-900 text-white dark:bg-zinc-800 dark:text-zinc-50'
                           : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
                       }`}
                     >
-                      {CATEGORY_LABELS[cat]}{' '}
-                      <span className="font-mono tabular-nums opacity-65 ml-1">
-                        {categoryCounts[cat]}
-                      </span>
+                      {sev === 'ALL'
+                        ? 'All Severities'
+                        : sev === 'CRITICAL'
+                          ? 'Critical'
+                          : sev === 'WARNING'
+                            ? 'Warning'
+                            : 'Info'}
                     </button>
-                  );
-                })}
+                  ))}
+                </div>
               </div>
 
-              <div className="flex items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 self-start">
-                {(['ALL', 'CRITICAL', 'WARNING', 'INFO'] as const).map((sev) => (
-                  <button
-                    key={sev}
-                    type="button"
-                    onClick={() => setSeverityFilter(sev)}
-                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      severityFilter === sev
-                        ? 'bg-zinc-900 text-white dark:bg-zinc-800 dark:text-zinc-50'
-                        : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
-                    }`}
-                  >
-                    {sev === 'ALL'
-                      ? 'All Severities'
-                      : sev === 'CRITICAL'
-                        ? 'Critical'
-                        : sev === 'WARNING'
-                          ? 'Warning'
-                          : 'Info'}
-                  </button>
-                ))}
-              </div>
-            </div>
+              {filteredIssues.length === 0 ? (
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/50 p-10 text-center space-y-2">
+                  <CheckCircle2 className="w-7 h-7 text-emerald-600 dark:text-emerald-400 mx-auto" />
+                  <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
+                    {issues.length === 0
+                      ? scan.summary?.verdict === 'UNVERIFIED'
+                        ? 'No defects flagged, but required checks remain unassessed (verdict: UNVERIFIED).'
+                        : 'Zero issues detected — ready to ship.'
+                      : 'No issues match the selected filters.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredIssues.map((issue: ScanIssue) => {
+                    const isExpanded = expandedIssueIds.has(issue.id);
+                    const severityMeta =
+                      issue.severity === 'CRITICAL'
+                        ? { label: 'Critical', cls: 'text-rose-700 dark:text-rose-400', Icon: AlertCircle }
+                        : issue.severity === 'WARNING'
+                          ? { label: 'Warning', cls: 'text-amber-700 dark:text-amber-400', Icon: AlertTriangle }
+                          : { label: 'Info', cls: 'text-sky-700 dark:text-sky-400', Icon: Info };
+                    const SevIcon = severityMeta.Icon;
 
-            {filteredIssues.length === 0 ? (
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/50 p-10 text-center space-y-2">
-                <CheckCircle2 className="w-7 h-7 text-emerald-600 dark:text-emerald-400 mx-auto" />
-                <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
-                  {issues.length === 0
-                    ? 'Zero issues detected — ready to ship.'
-                    : 'No issues match the selected filters.'}
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {filteredIssues.map((issue: ScanIssue) => {
-                  const isExpanded = expandedIssueIds.has(issue.id);
-                  const severityMeta =
-                    issue.severity === 'CRITICAL'
-                      ? { label: 'Critical', cls: 'text-rose-700 dark:text-rose-400', Icon: AlertCircle }
-                      : issue.severity === 'WARNING'
-                        ? { label: 'Warning', cls: 'text-amber-700 dark:text-amber-400', Icon: AlertTriangle }
-                        : { label: 'Info', cls: 'text-sky-700 dark:text-sky-400', Icon: Info };
-                  const SevIcon = severityMeta.Icon;
-
-                  return (
-                    <div
-                      key={issue.id}
-                      className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 overflow-hidden"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => toggleIssue(issue.id)}
-                        className="w-full text-left px-5 py-4 flex items-start justify-between gap-4 hover:bg-zinc-50 dark:hover:bg-zinc-800/30 transition-colors cursor-pointer"
+                    return (
+                      <div
+                        key={issue.id}
+                        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 overflow-hidden"
                       >
-                        <div className="space-y-1.5 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <span className={`inline-flex items-center gap-1 font-semibold ${severityMeta.cls}`}>
-                              <SevIcon className="w-3.5 h-3.5" />
-                              {severityMeta.label}
-                            </span>
-                            <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
-                            <span className="text-zinc-700 dark:text-zinc-300 font-medium">
-                              {CATEGORY_LABELS[issue.category]}
-                            </span>
-                            {typeof issue.evidence?.ruleId === 'string' && (
-                              <>
-                                <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
-                                <span className="font-mono text-zinc-500 dark:text-zinc-400">
-                                  {issue.evidence.ruleId}
-                                </span>
-                              </>
-                            )}
-                            {typeof issue.evidence?.confidence === 'string' && (
-                              <>
-                                <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
-                                <span className="text-zinc-500 dark:text-zinc-400">
-                                  confidence {issue.evidence.confidence}
-                                </span>
-                              </>
-                            )}
-                            <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
-                            <span className="font-mono text-zinc-500 dark:text-zinc-400 truncate max-w-md">
-                              {issue.pageUrl}
-                            </span>
-                          </div>
-                          <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
-                            {issue.title}
-                          </h3>
-                          <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                            {issue.description}
-                          </p>
-                        </div>
-                        <span className="text-zinc-400 shrink-0 mt-1">
-                          {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                        </span>
-                      </button>
-
-                      {isExpanded && (
-                        <div className="px-5 pb-5 pt-3 border-t border-zinc-200 dark:border-zinc-800/80 space-y-4 bg-zinc-50 dark:bg-zinc-950/50">
-                          <div className="space-y-1">
-                            <h4 className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                              How to Fix
-                            </h4>
-                            <p className="text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
-                              {issue.remediation}
+                        <button
+                          type="button"
+                          onClick={() => toggleIssue(issue.id)}
+                          className="w-full text-left px-5 py-4 flex items-start justify-between gap-4 hover:bg-zinc-50 dark:hover:bg-zinc-800/30 transition-colors cursor-pointer"
+                        >
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className={`inline-flex items-center gap-1 font-semibold ${severityMeta.cls}`}>
+                                <SevIcon className="w-3.5 h-3.5" />
+                                {severityMeta.label}
+                              </span>
+                              <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                              <span className="text-zinc-700 dark:text-zinc-300 font-medium">
+                                {CATEGORY_LABELS[issue.category]}
+                              </span>
+                              {typeof issue.evidence?.ruleId === 'string' && (
+                                <>
+                                  <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                                  <span className="font-mono text-zinc-500 dark:text-zinc-400">
+                                    {issue.evidence.ruleId}
+                                  </span>
+                                </>
+                              )}
+                              {typeof issue.evidence?.confidence === 'string' && (
+                                <>
+                                  <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                                  <span className="text-zinc-500 dark:text-zinc-400">
+                                    confidence {issue.evidence.confidence}
+                                  </span>
+                                </>
+                              )}
+                              <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-600">·</span>
+                              <span className="font-mono text-zinc-500 dark:text-zinc-400 truncate max-w-md">
+                                {issue.pageUrl}
+                              </span>
+                            </div>
+                            <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                              {issue.title}
+                            </h3>
+                            <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                              {issue.description}
                             </p>
                           </div>
+                          <span className="text-zinc-400 shrink-0 mt-1">
+                            {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                          </span>
+                        </button>
 
-                          <div className="space-y-1.5">
-                            <h4 className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-                              Captured Evidence
-                            </h4>
-                            {typeof issue.evidence?.screenshotDataUrl === 'string' &&
-                              issue.evidence.screenshotDataUrl.startsWith('data:image/') && (
-                                <div className="mb-3 rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-zinc-100 dark:bg-zinc-950 max-w-md">
-                                  <img
-                                    src={issue.evidence.screenshotDataUrl}
-                                    alt={`Screenshot evidence for ${issue.title}`}
-                                    referrerPolicy="no-referrer"
-                                    className="w-full h-auto object-contain"
-                                  />
-                                </div>
-                              )}
-                            <pre className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-3.5 text-xs font-mono text-zinc-800 dark:text-zinc-300 overflow-x-auto">
-                              {JSON.stringify(
-                                issue.evidence?.screenshotDataUrl
-                                  ? { ...issue.evidence, screenshotDataUrl: '[screenshot rendered above]' }
-                                  : issue.evidence,
-                                null,
-                                2
-                              )}
-                            </pre>
+                        {isExpanded && (
+                          <div className="px-5 pb-5 pt-3 border-t border-zinc-200 dark:border-zinc-800/80 space-y-4 bg-zinc-50 dark:bg-zinc-950/50">
+                            <div className="space-y-1">
+                              <h4 className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                                How to Fix
+                              </h4>
+                              <p className="text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                                {issue.remediation}
+                              </p>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <h4 className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                                Captured Evidence
+                              </h4>
+                              {typeof issue.evidence?.screenshotDataUrl === 'string' &&
+                                issue.evidence.screenshotDataUrl.startsWith('data:image/') && (
+                                  <div className="mb-3 rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-zinc-100 dark:bg-zinc-950 max-w-md">
+                                    <img
+                                      src={issue.evidence.screenshotDataUrl}
+                                      alt={`Screenshot evidence for ${issue.title}`}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-auto object-contain"
+                                    />
+                                  </div>
+                                )}
+                              <pre className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-3.5 text-xs font-mono text-zinc-800 dark:text-zinc-300 overflow-x-auto">
+                                {JSON.stringify(
+                                  issue.evidence?.screenshotDataUrl
+                                    ? { ...issue.evidence, screenshotDataUrl: '[screenshot rendered above]' }
+                                    : issue.evidence,
+                                  null,
+                                  2
+                                )}
+                              </pre>
+                            </div>
                           </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
         </>
-      )}
+        );
+      })()}
 
       {lightboxShot && (
         <div

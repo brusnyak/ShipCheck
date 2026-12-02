@@ -92,6 +92,7 @@ export interface ShipCheckStore {
   listRecentScans(limit?: number): Promise<ScanRunRecord[]>;
   listScansByOwner(ownerId: string, limit?: number): Promise<ScanRunRecord[]>;
   listScansByProject(projectId: string, limit?: number): Promise<ScanRunRecord[]>;
+  findPreviousCompletedScan(current: ScanRunRecord): Promise<ScanRunRecord | null>;
   clearForTesting(): Promise<void>;
 }
 
@@ -675,6 +676,43 @@ export class SqliteStore implements ShipCheckStore {
     return rows.map((r) => this.mapScanRun(r));
   }
 
+  async findPreviousCompletedScan(current: ScanRunRecord): Promise<ScanRunRecord | null> {
+    let row: Record<string, unknown> | undefined;
+    if (current.projectId) {
+      row = this.db
+        .prepare(
+          `SELECT * FROM scan_runs
+           WHERE project_id = ? AND id != ? AND status = 'COMPLETED' AND created_at < ?
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(current.projectId, current.id, current.createdAt) as Record<string, unknown> | undefined;
+    }
+    if (!row) {
+      row = this.db
+        .prepare(
+          `SELECT * FROM scan_runs
+           WHERE target_url = ? AND id != ? AND status = 'COMPLETED' AND created_at < ?
+             AND (is_public = 1 OR (? IS NOT NULL AND owner_id = ?))
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(
+          current.targetUrl,
+          current.id,
+          current.createdAt,
+          current.ownerId,
+          current.ownerId
+        ) as Record<string, unknown> | undefined;
+    }
+    if (!row) return null;
+    const issueRows = this.db
+      .prepare('SELECT * FROM scan_issues WHERE scan_run_id = ? ORDER BY created_at ASC')
+      .all(String(row.id)) as Array<Record<string, unknown>>;
+    return this.mapScanRun(
+      row,
+      issueRows.map((i) => this.mapIssue(i))
+    );
+  }
+
   async clearForTesting(): Promise<void> {
     this.db.exec(`
       DELETE FROM scan_issues;
@@ -700,9 +738,10 @@ const dbPath = isTestEnv
       : path.resolve(process.cwd(), 'backend', 'data', 'shipcheck.db'));
 
 export const activeDatabaseEngine: 'postgres' | 'sqlite' = usePostgres ? 'postgres' : 'sqlite';
+const enableDemoSeed = !isTestEnv && process.env.ENABLE_DEMO_SEED === 'true';
 
 export const store: ShipCheckStore = usePostgres
-  ? new PrismaStore({ seedOnEmpty: true })
+  ? new PrismaStore({ seedOnEmpty: enableDemoSeed })
   : new SqliteStore(dbPath, {
-      seedOnEmpty: !isTestEnv,
+      seedOnEmpty: enableDemoSeed,
     });

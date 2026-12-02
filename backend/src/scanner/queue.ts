@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { ScanMode, ScanProgressEvent, ScanStatus } from '../types.ts';
 import { store } from '../db/store.ts';
+import { buildWebsiteAuditReport } from './auditReportBridge.ts';
 import { runDualModeAudit } from './engine.ts';
 
 interface QueuedJob {
@@ -9,6 +10,8 @@ interface QueuedJob {
   targetUrl: string;
   allowLocalScans?: boolean;
   maxPages?: number;
+  authHeaders?: Record<string, string>;
+  probeMedia?: boolean;
 }
 
 class ScanQueueManager {
@@ -104,6 +107,8 @@ class ScanQueueManager {
       const result = await runDualModeAudit(job.targetUrl, {
         allowLocalScans: job.allowLocalScans,
         maxPages: job.maxPages,
+        authHeaders: job.authHeaders,
+        probeMedia: job.probeMedia,
         onStep: (step, label, progressPct, scanMode, pagesScanned) => {
           this.publishEvent({
             scanId: job.scanId,
@@ -121,12 +126,27 @@ class ScanQueueManager {
 
       await store.addScanIssues(job.scanId, result.issues);
       const completedAt = new Date().toISOString();
+      const auditReport = buildWebsiteAuditReport({
+        id: job.scanId,
+        targetUrl: job.targetUrl,
+        scanMode: result.scanMode,
+        issues: result.issues,
+        summary: result.summary,
+        pagesScanned: result.pagesScanned,
+        maxPages: job.maxPages,
+        startedAt,
+        completedAt,
+      });
+
       await store.updateScanRun(job.scanId, {
         status: ScanStatus.COMPLETED,
         scanMode: result.scanMode,
         score: result.score,
         grade: result.grade,
-        summary: result.summary,
+        summary: {
+          ...result.summary,
+          auditReport,
+        },
         pagesScanned: result.pagesScanned,
         durationMs: result.durationMs,
         completedAt,
@@ -169,6 +189,30 @@ class ScanQueueManager {
       this.activeCount -= 1;
       void this.processNext();
     }
+  }
+
+  async cancel(scanId: string, shareSlug: string): Promise<boolean> {
+    const idx = this.queue.findIndex((item) => item.scanId === scanId || item.shareSlug === shareSlug);
+    if (idx !== -1) {
+      this.queue.splice(idx, 1);
+    }
+    const completedAt = new Date().toISOString();
+    await store.updateScanRun(scanId, {
+      status: ScanStatus.FAILED,
+      errorMessage: 'Audit cancelled by user.',
+      completedAt,
+    });
+    this.publishEvent({
+      scanId,
+      shareSlug,
+      status: ScanStatus.FAILED,
+      step: 'cancelled',
+      label: 'Audit cancelled by user',
+      progressPct: 100,
+      errorMessage: 'Audit cancelled by user.',
+      timestamp: completedAt,
+    });
+    return true;
   }
 }
 

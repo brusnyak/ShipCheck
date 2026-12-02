@@ -1,13 +1,38 @@
+import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
+import {
+  AUDIT_PACKS,
+  getAuditPack,
+  type AuditDomain,
+  type AuditReport,
+} from '../../../shared/auditCore.ts';
+import { DEFAULT_POLICY_BENCHMARKS } from '../../../shared/policyBenchmarks.ts';
 import { activeDatabaseEngine, store } from '../db/store.ts';
 import { optionalAuth, requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import { getPlanDefinition } from '../plans.ts';
+import {
+  auditReportToScanPersistence,
+  buildWebsiteAuditReport,
+  extractOrBuildAuditReport,
+} from '../scanner/auditReportBridge.ts';
+import {
+  runAutomationAudit,
+  type AutomationWorkflowSpec,
+} from '../scanner/automationEngine.ts';
+import {
+  runBusinessAudit,
+  type BusinessAuditInput,
+} from '../scanner/businessEngine.ts';
+import { computeScanDiff } from '../scanner/diff.ts';
+import { runDualModeAudit } from '../scanner/engine.ts';
+import { composeCompleteLaunchAudit } from '../scanner/launchEngine.ts';
 import { scanQueue } from '../scanner/queue.ts';
 import { buildSarifReport } from '../scanner/sarif.ts';
+import { sanitizeAuthHeaders } from '../security/headers.ts';
 import { normalizeAndValidateUrl, SsrfGuardError } from '../security/ssrf.ts';
-import { PlanTier, ScanStatus, TriggerType, type UserRecord } from '../types.ts';
+import { PlanTier, ScanMode, ScanStatus, TriggerType, type UserRecord } from '../types.ts';
 import { createBillingRouter } from './billing.ts';
 
 const createScanSchema = z.object({
@@ -15,6 +40,24 @@ const createScanSchema = z.object({
   projectId: z.string().trim().max(128).optional(),
   isDemo: z.boolean().optional(),
   isPublic: z.boolean().optional(),
+  probeMedia: z.boolean().optional(),
+  authHeaders: z.record(z.string(), z.string()).optional(),
+});
+
+const createAuditSchema = z.object({
+  domain: z.enum(['development', 'website', 'business', 'automation', 'launch']).default('website'),
+  target: z.string().trim().min(1, 'Audit target is required').max(512),
+  projectId: z.string().trim().max(128).optional(),
+  isDemo: z.boolean().optional(),
+  isPublic: z.boolean().optional(),
+  probeMedia: z.boolean().optional(),
+  authHeaders: z.record(z.string(), z.string()).optional(),
+  businessInput: z.record(z.string(), z.unknown()).optional(),
+  competitorUrls: z.array(z.string().trim().max(512)).max(5).optional(),
+  workflow: z.record(z.string(), z.unknown()).optional(),
+  executeDrills: z.boolean().optional(),
+  domainReports: z.array(z.record(z.string(), z.unknown())).max(4).optional(),
+  notApplicableDomains: z.array(z.enum(['development', 'website', 'business', 'automation'])).optional(),
 });
 
 const createProjectSchema = z.object({
@@ -39,6 +82,8 @@ const syncProjectsSchema = z.object({
 const webhookBodySchema = z.object({
   deployUrl: z.string().trim().max(512).optional(),
   isPublic: z.boolean().optional(),
+  probeMedia: z.boolean().optional(),
+  authHeaders: z.record(z.string(), z.string()).optional(),
 }).optional();
 
 function isDemoFixtureEnabled(): boolean {
@@ -54,10 +99,25 @@ function isLocalDemoFixtureUrl(rawUrl: string, req: Request): boolean {
       parsed.hostname === '127.0.0.1' ||
       parsed.hostname === 'localhost' ||
       parsed.host === reqHost;
-    return isLocalHost && parsed.pathname === '/api/demo/broken-target';
+    return (
+      isLocalHost &&
+      (parsed.pathname === '/api/demo/broken-target' ||
+        parsed.pathname === '/api/demo/broken-media')
+    );
   } catch {
     return false;
   }
+}
+
+function verifyMcpBearerToken(req: Request): boolean {
+  const configured = process.env.SHIPCHECK_MCP_TOKEN?.trim();
+  if (!configured) return true;
+  const authHeader = String(req.headers.authorization || '');
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match?.[1]) return false;
+  const suppliedHash = crypto.createHash('sha256').update(match[1].trim()).digest();
+  const expectedHash = crypto.createHash('sha256').update(configured).digest();
+  return crypto.timingSafeEqual(suppliedHash, expectedHash);
 }
 
 async function resolveAuthenticatedUserRecord(req: AuthRequest): Promise<UserRecord | null> {
@@ -265,6 +325,44 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
     res.status(404).send('Asset not found');
   });
 
+  // Built-in broken video, audio, captions, and HLS manifest fixture for runtime media testing
+  router.get('/demo/broken-media', (_req: Request, res: Response) => {
+    if (!isDemoFixtureEnabled()) {
+      res.status(404).json({ error: 'Demo fixture is disabled.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Demo video and audio readiness test fixture." />
+    <title>Broken Media & Stream Demo — ShipCheck</title>
+  </head>
+  <body style="font-family: sans-serif; margin: 0; padding: 24px; background: #0f172a; color: #e2e8f0;">
+    <main>
+      <h1>Media &amp; Stream Player Verification Demo</h1>
+      <p>Demonstrates broken MP4 source, unmuted autoplay violation, missing caption tracks, broken audio, and broken HLS playlist.</p>
+      <video src="/api/demo/missing-video.mp4" poster="/api/demo/missing-poster.png" autoplay width="640" height="360"></video>
+      <audio src="/api/demo/missing-audio.mp3"></audio>
+      <video controls muted playsinline>
+        <source src="/api/demo/broken-hls.m3u8" type="application/vnd.apple.mpegurl" />
+      </video>
+    </main>
+  </body>
+</html>`);
+  });
+
+  router.get('/demo/broken-hls.m3u8', (_req: Request, res: Response) => {
+    if (!isDemoFixtureEnabled()) {
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    res.send('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/api/demo/missing-segment.ts\n#EXT-X-ENDLIST\n');
+  });
+
   router.post('/scans', scanLimiter, optionalAuth, async (req: AuthRequest, res: Response) => {
     const parsed = createScanSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -274,7 +372,8 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       return;
     }
 
-    const { url, projectId, isPublic: requestedPublic } = parsed.data;
+    const { url, projectId, isPublic: requestedPublic, probeMedia, authHeaders: rawAuthHeaders } = parsed.data;
+    const authHeaders = sanitizeAuthHeaders(rawAuthHeaders);
     const allowLocalForDemo = isLocalDemoFixtureUrl(url, req);
     const allowLocalScans = process.env.ALLOW_LOCAL_SCANS === 'true' || allowLocalForDemo;
 
@@ -346,6 +445,8 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       targetUrl: validated.normalizedUrl,
       allowLocalScans,
       maxPages,
+      authHeaders,
+      probeMedia: probeMedia !== false,
     };
 
     if (process.env.VERCEL === '1') {
@@ -421,6 +522,53 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
     res.setHeader('Content-Type', 'application/sarif+json; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="shipcheck-${scan.shareSlug}.sarif.json"`);
     res.json(buildSarifReport(scan));
+  });
+
+  router.get('/scans/:idOrSlug/diff', optionalAuth, async (req: AuthRequest, res: Response) => {
+    const idOrSlug = String(req.params.idOrSlug || '');
+    const scan = await store.getScanByIdOrSlug(idOrSlug);
+    if (!scan) {
+      res.status(404).json({ error: 'Scan report not found.' });
+      return;
+    }
+    const authUser = !scan.isPublic || req.query.against ? await resolveAuthenticatedUserRecord(req) : null;
+    const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+    if (!scan.isPublic) {
+      if (!callerUid || callerUid !== scan.ownerId) {
+        res.status(403).json({ error: 'This launch report is private. Sign in as the project owner to compare diffs.' });
+        return;
+      }
+    }
+
+    const againstParam = typeof req.query.against === 'string' ? req.query.against.trim() : '';
+    let baseline = againstParam
+      ? await store.getScanByIdOrSlug(againstParam)
+      : await store.findPreviousCompletedScan(scan);
+
+    if (baseline && !baseline.isPublic) {
+      if (!callerUid || callerUid !== baseline.ownerId) {
+        if (againstParam) {
+          res.status(403).json({ error: 'Baseline report is private.' });
+          return;
+        }
+        baseline = null;
+      }
+    }
+
+    if (!baseline || baseline.status !== ScanStatus.COMPLETED || scan.status !== ScanStatus.COMPLETED) {
+      res.json({
+        currentSlug: scan.shareSlug,
+        baselineSlug: baseline?.shareSlug ?? null,
+        diff: null,
+      });
+      return;
+    }
+
+    res.json({
+      currentSlug: scan.shareSlug,
+      baselineSlug: baseline.shareSlug,
+      diff: computeScanDiff(scan, baseline),
+    });
   });
 
   router.get('/scans/:idOrSlug/stream', optionalAuth, async (req: AuthRequest, res: Response) => {
@@ -657,6 +805,8 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
 
     const requestedPublic = parsedBody.success ? parsedBody.data?.isPublic : undefined;
     const isPublic = requestedPublic === false && limits.allowPrivateScans ? false : true;
+    const authHeaders = parsedBody.success ? sanitizeAuthHeaders(parsedBody.data?.authHeaders) : undefined;
+    const probeMedia = parsedBody.success && parsedBody.data?.probeMedia === false ? false : true;
 
     const allowLocalScans =
       process.env.ALLOW_LOCAL_SCANS === 'true' || isLocalDemoFixtureUrl(targetCandidate, req);
@@ -687,6 +837,8 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       targetUrl: validated.normalizedUrl,
       allowLocalScans,
       maxPages: limits.maxPagesPerScan,
+      authHeaders,
+      probeMedia,
     };
 
     if (process.env.VERCEL === '1') {
@@ -717,6 +869,15 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
 
   // Remote HTTP MCP (Model Context Protocol) JSON-RPC 2.0 endpoint for AI coding agents
   router.post('/mcp', async (req: Request, res: Response) => {
+    if (!verifyMcpBearerToken(req)) {
+      res.status(401).json({
+        jsonrpc: '2.0',
+        id: (req.body as { id?: string | number | null })?.id ?? null,
+        error: { code: -32003, message: 'Unauthorized: invalid or missing SHIPCHECK_MCP_TOKEN bearer token' },
+      });
+      return;
+    }
+
     const body = req.body as {
       jsonrpc?: string;
       id?: string | number | null;
@@ -737,7 +898,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
     if (body.method === 'initialize') {
       reply({
         protocolVersion: '2024-11-05',
-        serverInfo: { name: 'shipcheck-mcp', version: '1.0.0' },
+        serverInfo: { name: 'shipcheck-mcp', version: '2.0.0' },
         capabilities: { tools: {} },
       });
       return;
@@ -753,13 +914,75 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
         tools: [
           {
             name: 'shipcheck_audit_url',
-            description: 'Run a pre-launch QA audit on a public URL and return readiness score, grade, and critical findings.',
+            description: 'Run a live Playwright/HTTP audit on a URL checking video/audio/HLS streams, Web Vitals, broken links, console errors, API failures, mobile overflow, SEO, and security headers.',
             inputSchema: {
               type: 'object',
               properties: {
                 url: { type: 'string', description: 'Public http/https URL to audit' },
+                probeMedia: { type: 'boolean', description: 'Verify video, audio, HLS/DASH streams, captions, and byte-range headers (default true)' },
+                maxPages: { type: 'number', description: 'Maximum same-origin pages to crawl (1-8)' },
+                authHeaders: { type: 'object', description: 'Optional ephemeral staging auth/bypass headers (same-origin only, never persisted)' },
               },
               required: ['url'],
+            },
+          },
+          {
+            name: 'shipcheck_audit_business',
+            description: 'Audit unit economics, demand proof, competitor pricing, and live Playwright-rendered landing/pricing page CRO.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                target: { type: 'string', description: 'Offer label or URL' },
+                offerUrl: { type: 'string', description: 'Live pricing/landing page URL to inspect' },
+                stage: { type: 'string', enum: ['launched', 'prelaunch'] },
+                segment: { type: 'string', enum: ['smb', 'mid_market', 'enterprise'] },
+                economics: { type: 'object', description: 'Unit economics: grossMarginPct, priceMonthlyUsd, cogsMonthlyUsd, ltvUsd, cacUsd, paybackMonths, monthlyChurnPct' },
+                demand: { type: 'object', description: 'Demand proof: paidCommitmentsCount, activePayingCustomers, buyerInterviewsCount, waitlistSignupsCount' },
+                acquisition: { type: 'object', description: 'Channel proof: primaryChannel, conversionRatePct, monthlyVisitors' },
+                competitorUrls: { type: 'array', items: { type: 'string' } },
+              },
+              required: ['target'],
+            },
+          },
+          {
+            name: 'shipcheck_audit_automation',
+            description: 'Verify agent/workflow tool permissions, HITL approval gates, cost/retry budgets, idempotency, kill switches, and optionally execute live failure drills.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                target: { type: 'string', description: 'Workflow or agent name' },
+                workflow: { type: 'object', description: 'AutomationWorkflowSpec manifest' },
+                executeDrills: { type: 'boolean', description: 'Execute live replay/503/kill-switch drills against workflow.drillTarget.baseUrl' },
+              },
+              required: ['target', 'workflow'],
+            },
+          },
+          {
+            name: 'shipcheck_compose_launch',
+            description: 'Compose a non-compensatory Complete Launch Audit across Website, Business, and Automation domains.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                target: { type: 'string', description: 'Primary launch URL or target name' },
+                businessInput: { type: 'object' },
+                workflow: { type: 'object' },
+                executeDrills: { type: 'boolean' },
+                probeMedia: { type: 'boolean' },
+                notApplicableDomains: { type: 'array', items: { type: 'string', enum: ['development', 'website', 'business', 'automation'] } },
+              },
+              required: ['target'],
+            },
+          },
+          {
+            name: 'shipcheck_compare_reports',
+            description: 'Compare a scan against a baseline (or automatic previous scan of the same target) to detect new/resolved regressions and Web Vitals deltas.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                currentSlug: { type: 'string', description: 'Current scan shareSlug or ID' },
+                baselineSlug: { type: 'string', description: 'Optional explicit baseline shareSlug or ID' },
+              },
+              required: ['currentSlug'],
             },
           },
           {
@@ -781,6 +1004,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
               properties: {
                 token: { type: 'string', description: 'Project deploy webhook token (sc_wh_...)' },
                 deployUrl: { type: 'string', description: 'Optional override preview deploy URL' },
+                probeMedia: { type: 'boolean', description: 'Verify video/audio/HLS assets' },
               },
               required: ['token'],
             },
@@ -800,6 +1024,12 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
           const allowLocalForDemo = isLocalDemoFixtureUrl(url, req);
           const allowLocalScans = process.env.ALLOW_LOCAL_SCANS === 'true' || allowLocalForDemo;
           const validated = await normalizeAndValidateUrl(url, { allowLocalScans });
+          const maxPages = Math.min(
+            8,
+            Math.max(1, Number(args.maxPages) || getPlanDefinition(PlanTier.AUDIT).maxPagesPerScan)
+          );
+          const authHeaders = sanitizeAuthHeaders(args.authHeaders);
+          const probeMedia = args.probeMedia !== false;
           const scan = await store.createScanRun({
             targetUrl: validated.normalizedUrl,
             triggerType: TriggerType.MANUAL,
@@ -810,7 +1040,9 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
             shareSlug: scan.shareSlug,
             targetUrl: validated.normalizedUrl,
             allowLocalScans,
-            maxPages: getPlanDefinition(PlanTier.AUDIT).maxPagesPerScan,
+            maxPages,
+            authHeaders,
+            probeMedia,
           });
 
           const latest = (await store.getScanByIdOrSlug(scan.id)) ?? scan;
@@ -833,6 +1065,243 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
                   null,
                   2
                 ),
+              },
+            ],
+          });
+          return;
+        }
+
+        if (toolName === 'shipcheck_audit_business') {
+          const target = String(args.target || '').trim();
+          if (!target) {
+            replyError(-32602, 'target is required');
+            return;
+          }
+          const allowLocalScans = process.env.ALLOW_LOCAL_SCANS === 'true' || isLocalDemoFixtureUrl(target, req);
+          const offerUrl = typeof args.offerUrl === 'string' && args.offerUrl.trim()
+            ? args.offerUrl.trim()
+            : /^https?:\/\//i.test(target)
+              ? target
+              : undefined;
+          const compUrls = Array.isArray(args.competitorUrls)
+            ? args.competitorUrls.map(String).slice(0, 5)
+            : undefined;
+          const report = await runBusinessAudit({
+            targetLabel: target,
+            offerUrl,
+            stage: args.stage === 'prelaunch' ? 'prelaunch' : 'launched',
+            segment:
+              args.segment === 'enterprise' || args.segment === 'mid_market' || args.segment === 'smb'
+                ? args.segment
+                : undefined,
+            economics: args.economics as BusinessAuditInput['economics'],
+            demand: args.demand as BusinessAuditInput['demand'],
+            acquisition: args.acquisition as BusinessAuditInput['acquisition'],
+            competitorUrls: compUrls,
+            allowLocalScans,
+            authHeaders: sanitizeAuthHeaders(args.authHeaders),
+          });
+          const persisted = auditReportToScanPersistence(report, target);
+          const scan = await store.createScanRun({
+            targetUrl: target,
+            triggerType: TriggerType.MANUAL,
+            isPublic: true,
+          });
+          if (persisted.issues.length > 0) {
+            await store.addScanIssues(scan.id, persisted.issues);
+          }
+          await store.updateScanRun(scan.id, {
+            status: ScanStatus.COMPLETED,
+            scanMode: ScanMode.HTTP_CHEERIO,
+            score: persisted.score,
+            grade: persisted.grade,
+            pagesScanned: 1,
+            durationMs: 1,
+            summary: persisted.summary,
+            startedAt: report.startedAt,
+            completedAt: report.completedAt ?? new Date().toISOString(),
+          });
+          reply({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    shareSlug: scan.shareSlug,
+                    reportPath: `/reports/${scan.shareSlug}`,
+                    report,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          });
+          return;
+        }
+
+        if (toolName === 'shipcheck_audit_automation') {
+          const target = String(args.target || '').trim();
+          const workflow = (args.workflow || {}) as Partial<AutomationWorkflowSpec>;
+          if (!target) {
+            replyError(-32602, 'target is required');
+            return;
+          }
+          const allowLocalScans = process.env.ALLOW_LOCAL_SCANS === 'true';
+          if (workflow.drillTarget?.baseUrl) {
+            await normalizeAndValidateUrl(workflow.drillTarget.baseUrl, { allowLocalScans });
+          }
+          const report = await runAutomationAudit({
+            targetLabel: target,
+            workflow: { name: workflow.name || target, ...workflow },
+            executeDrills: Boolean(args.executeDrills),
+            allowLocalScans,
+          });
+          const persisted = auditReportToScanPersistence(report, target);
+          const scan = await store.createScanRun({
+            targetUrl: target,
+            triggerType: TriggerType.MANUAL,
+            isPublic: true,
+          });
+          if (persisted.issues.length > 0) {
+            await store.addScanIssues(scan.id, persisted.issues);
+          }
+          await store.updateScanRun(scan.id, {
+            status: ScanStatus.COMPLETED,
+            scanMode: ScanMode.HTTP_CHEERIO,
+            score: persisted.score,
+            grade: persisted.grade,
+            pagesScanned: 1,
+            durationMs: 1,
+            summary: persisted.summary,
+            startedAt: report.startedAt,
+            completedAt: report.completedAt ?? new Date().toISOString(),
+          });
+          reply({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    shareSlug: scan.shareSlug,
+                    reportPath: `/reports/${scan.shareSlug}`,
+                    report,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          });
+          return;
+        }
+
+        if (toolName === 'shipcheck_compose_launch') {
+          const target = String(args.target || '').trim();
+          if (!target) {
+            replyError(-32602, 'target is required');
+            return;
+          }
+          const allowLocalScans =
+            process.env.ALLOW_LOCAL_SCANS === 'true' || isLocalDemoFixtureUrl(target, req);
+          const domainReports: AuditReport[] = [];
+          if (/^https?:\/\//i.test(target)) {
+            const validated = await normalizeAndValidateUrl(target, { allowLocalScans });
+            const webStart = new Date().toISOString();
+            const webOut = await runDualModeAudit(validated.normalizedUrl, {
+              allowLocalScans,
+              maxPages: 3,
+              probeMedia: args.probeMedia !== false,
+            });
+            domainReports.push(
+              buildWebsiteAuditReport({
+                id: `web_mcp_${Date.now()}`,
+                targetUrl: validated.normalizedUrl,
+                scanMode: webOut.scanMode,
+                issues: webOut.issues,
+                summary: webOut.summary,
+                pagesScanned: webOut.pagesScanned,
+                maxPages: 3,
+                startedAt: webStart,
+                completedAt: new Date().toISOString(),
+              })
+            );
+          }
+          if (args.businessInput && typeof args.businessInput === 'object') {
+            const rawBiz = args.businessInput as Partial<BusinessAuditInput>;
+            domainReports.push(
+              await runBusinessAudit({
+                ...rawBiz,
+                targetLabel: rawBiz.targetLabel || target,
+                allowLocalScans,
+              })
+            );
+          }
+          if (args.workflow && typeof args.workflow === 'object') {
+            const rawWf = args.workflow as Partial<AutomationWorkflowSpec>;
+            if (rawWf.drillTarget?.baseUrl) {
+              await normalizeAndValidateUrl(rawWf.drillTarget.baseUrl, { allowLocalScans });
+            }
+            domainReports.push(
+              await runAutomationAudit({
+                targetLabel: rawWf.name || target,
+                workflow: { name: rawWf.name || target, ...rawWf },
+                executeDrills: Boolean(args.executeDrills),
+                allowLocalScans,
+              })
+            );
+          }
+          const notApplicable = Array.isArray(args.notApplicableDomains)
+            ? (args.notApplicableDomains.filter((d): d is 'development' | 'website' | 'business' | 'automation' =>
+                ['development', 'website', 'business', 'automation'].includes(String(d))
+              ))
+            : undefined;
+          const report = composeCompleteLaunchAudit({
+            targetLabel: target,
+            domainReports,
+            notApplicableDomains: notApplicable,
+          });
+          reply({
+            content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+          });
+          return;
+        }
+
+        if (toolName === 'shipcheck_compare_reports') {
+          const currentSlug = String(args.currentSlug || '').trim();
+          const current = await store.getScanByIdOrSlug(currentSlug);
+          if (!current || !current.isPublic) {
+            replyError(-32001, 'Current public scan report not found');
+            return;
+          }
+          const baselineSlug = typeof args.baselineSlug === 'string' ? args.baselineSlug.trim() : '';
+          let baseline = baselineSlug
+            ? await store.getScanByIdOrSlug(baselineSlug)
+            : await store.findPreviousCompletedScan(current);
+          if (baseline && !baseline.isPublic) {
+            baseline = null;
+          }
+          if (!baseline) {
+            reply({
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    currentSlug: current.shareSlug,
+                    baselineSlug: null,
+                    diff: null,
+                    message: 'No previous completed baseline found for comparison.',
+                  }, null, 2),
+                },
+              ],
+            });
+            return;
+          }
+          reply({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(computeScanDiff(current, baseline), null, 2),
               },
             ],
           });
@@ -884,6 +1353,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
             targetUrl: validated.normalizedUrl,
             allowLocalScans,
             maxPages: limits.maxPagesPerScan,
+            probeMedia: args.probeMedia !== false,
           });
           reply({
             content: [
@@ -913,6 +1383,488 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
     }
 
     replyError(-32601, `Method not found: ${body.method}`);
+  });
+
+  // Unified v1 Audit Packs, Benchmarks & Audit Contract (/api/audit-packs, /api/benchmarks, /api/audits/*)
+  router.get('/audit-packs', (_req: Request, res: Response) => {
+    res.json({ packs: AUDIT_PACKS });
+  });
+
+  router.get('/benchmarks', (_req: Request, res: Response) => {
+    res.json({ benchmarks: DEFAULT_POLICY_BENCHMARKS });
+  });
+
+  router.post('/audits', scanLimiter, optionalAuth, async (req: AuthRequest, res: Response) => {
+    const parsed = createAuditSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid audit request payload.',
+      });
+      return;
+    }
+
+    const {
+      domain,
+      target,
+      projectId,
+      isPublic: requestedPublic,
+      probeMedia,
+      authHeaders: rawAuthHeaders,
+      businessInput,
+      competitorUrls,
+      workflow,
+      executeDrills,
+      domainReports,
+      notApplicableDomains,
+    } = parsed.data;
+    const authHeaders = sanitizeAuthHeaders(rawAuthHeaders);
+    const pack = getAuditPack(domain as AuditDomain);
+    if (!pack || pack.status !== 'available') {
+      res.status(501).json({
+        error: pack?.availabilityReason || `Audit domain "${domain}" is not yet available.`,
+        code: 'AUDIT_PACK_UNAVAILABLE',
+        domain,
+      });
+      return;
+    }
+
+    if (domain === 'development') {
+      res.status(400).json({
+        error: 'Development repository audits run locally via CLI ("npx . --with-native" or "shipcheck .") so untrusted repositories are never executed remotely.',
+        code: 'CLI_REQUIRED_FOR_DEV_AUDIT',
+        domain,
+      });
+      return;
+    }
+
+    const allowLocalForDemo = isLocalDemoFixtureUrl(target, req);
+    const allowLocalScans = process.env.ALLOW_LOCAL_SCANS === 'true' || allowLocalForDemo;
+
+    if (projectId) {
+      const project = await store.getProjectById(projectId);
+      if (!project || (req.user && project.ownerId !== req.user.uid)) {
+        res.status(404).json({ error: 'Tracked project not found.' });
+        return;
+      }
+    }
+
+    let maxPages = getPlanDefinition(PlanTier.AUDIT).maxPagesPerScan;
+    let isPublic = true;
+    const authUser = await resolveAuthenticatedUserRecord(req);
+
+    if (authUser) {
+      const limits = getPlanDefinition(authUser.plan);
+      const monthlyUsed = await store.countMonthlyScansByOwner(authUser.uid);
+      if (monthlyUsed >= limits.monthlyScans) {
+        res.status(403).json({
+          error: `Monthly scan quota reached (${monthlyUsed}/${limits.monthlyScans} on the ${limits.name} plan). Upgrade on /pricing to run more audits.`,
+          code: 'SCAN_QUOTA_EXCEEDED',
+          upgradeUrl: '/pricing',
+        });
+        return;
+      }
+      maxPages = limits.maxPagesPerScan;
+      if (requestedPublic === false) {
+        if (!limits.allowPrivateScans) {
+          res.status(403).json({
+            error: `Private reports require Base or Pro. Your ${limits.name} plan creates public shareable reports.`,
+            code: 'PRIVATE_SCANS_UPGRADE_REQUIRED',
+            upgradeUrl: '/pricing',
+          });
+          return;
+        }
+        isPublic = false;
+      }
+    } else if (requestedPublic === false) {
+      res.status(401).json({
+        error: 'Sign in with a Base or Pro plan to create private launch reports.',
+      });
+      return;
+    }
+
+    // Handle Phase 2 (business), Phase 3 (automation), and Phase 4 (launch) inline execution
+    if (domain === 'business' || domain === 'automation' || domain === 'launch') {
+      const startTime = Date.now();
+      let report: AuditReport;
+      let normalizedTargetLabel = target;
+
+      try {
+        if (domain === 'business') {
+          const rawBiz = (businessInput ?? {}) as Partial<BusinessAuditInput>;
+          const candidateOfferUrl =
+            rawBiz.offerUrl || (/^https?:\/\//i.test(target) ? target : undefined);
+          if (candidateOfferUrl) {
+            const validatedOffer = await normalizeAndValidateUrl(candidateOfferUrl, {
+              allowLocalScans,
+            });
+            normalizedTargetLabel = validatedOffer.normalizedUrl;
+          }
+          const bizCompUrls = competitorUrls ?? rawBiz.competitorUrls;
+          if (bizCompUrls) {
+            for (const compUrl of bizCompUrls) {
+              await normalizeAndValidateUrl(compUrl, { allowLocalScans });
+            }
+          }
+          report = await runBusinessAudit({
+            ...rawBiz,
+            targetLabel: rawBiz.targetLabel || normalizedTargetLabel,
+            offerUrl: candidateOfferUrl,
+            competitorUrls: bizCompUrls,
+            allowLocalScans,
+            authHeaders,
+          });
+        } else if (domain === 'automation') {
+          const rawSpec = (workflow ?? {}) as Partial<AutomationWorkflowSpec>;
+          const spec: AutomationWorkflowSpec = {
+            name: rawSpec.name || target,
+            version: rawSpec.version,
+            unattended: rawSpec.unattended,
+            permissions: rawSpec.permissions,
+            budgets: rawSpec.budgets,
+            idempotency: rawSpec.idempotency,
+            killSwitch: rawSpec.killSwitch,
+            monitoring: rawSpec.monitoring,
+            drillTarget: rawSpec.drillTarget,
+          };
+          if (spec.drillTarget?.baseUrl) {
+            await normalizeAndValidateUrl(spec.drillTarget.baseUrl, { allowLocalScans });
+          }
+          report = await runAutomationAudit({
+            targetLabel: target,
+            workflow: spec,
+            executeDrills: Boolean(executeDrills),
+            allowLocalScans,
+          });
+        } else {
+          // Complete Launch Audit: merge passed domainReports + optionally execute website/business/automation targets
+          const reports: AuditReport[] = Array.isArray(domainReports)
+            ? (domainReports as unknown as AuditReport[])
+            : [];
+
+          if (/^https?:\/\//i.test(target) && !reports.some((r) => r.domains.includes('website'))) {
+            const validated = await normalizeAndValidateUrl(target, { allowLocalScans });
+            normalizedTargetLabel = validated.normalizedUrl;
+            const webStart = new Date().toISOString();
+            const webOut = await runDualModeAudit(validated.normalizedUrl, {
+              allowLocalScans,
+              maxPages,
+              authHeaders,
+              probeMedia: probeMedia !== false,
+            });
+            reports.push(
+              buildWebsiteAuditReport({
+                id: `web_${Date.now()}`,
+                targetUrl: validated.normalizedUrl,
+                scanMode: webOut.scanMode,
+                issues: webOut.issues,
+                summary: webOut.summary,
+                pagesScanned: webOut.pagesScanned,
+                maxPages,
+                startedAt: webStart,
+                completedAt: new Date().toISOString(),
+              })
+            );
+          }
+
+          if (businessInput && !reports.some((r) => r.domains.includes('business'))) {
+            const rawBiz = businessInput as Partial<BusinessAuditInput>;
+            if (rawBiz.offerUrl) {
+              await normalizeAndValidateUrl(rawBiz.offerUrl, { allowLocalScans });
+            }
+            reports.push(
+              await runBusinessAudit({
+                ...rawBiz,
+                targetLabel: rawBiz.targetLabel || normalizedTargetLabel,
+                allowLocalScans,
+                authHeaders,
+              })
+            );
+          }
+
+          if (workflow && !reports.some((r) => r.domains.includes('automation'))) {
+            const rawSpec = workflow as Partial<AutomationWorkflowSpec>;
+            if (rawSpec.drillTarget?.baseUrl) {
+              await normalizeAndValidateUrl(rawSpec.drillTarget.baseUrl, { allowLocalScans });
+            }
+            reports.push(
+              await runAutomationAudit({
+                targetLabel: rawSpec.name || normalizedTargetLabel,
+                workflow: { name: rawSpec.name || normalizedTargetLabel, ...rawSpec },
+                executeDrills: Boolean(executeDrills),
+                allowLocalScans,
+              })
+            );
+          }
+
+          report = composeCompleteLaunchAudit({
+            targetLabel: normalizedTargetLabel,
+            domainReports: reports,
+            notApplicableDomains,
+          });
+        }
+      } catch (err) {
+        if (err instanceof SsrfGuardError) {
+          res.status(400).json({ error: err.message, code: err.code });
+          return;
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : `Unable to execute ${domain} audit.`,
+        });
+        return;
+      }
+
+      const persisted = auditReportToScanPersistence(report, normalizedTargetLabel);
+      const scan = await store.createScanRun({
+        targetUrl: normalizedTargetLabel,
+        triggerType: TriggerType.MANUAL,
+        projectId: projectId ?? null,
+        ownerId: authUser?.uid ?? req.user?.uid ?? null,
+        isPublic,
+      });
+
+      const durationMs = Math.max(1, Date.now() - startTime);
+      if (persisted.issues.length > 0) {
+        await store.addScanIssues(scan.id, persisted.issues);
+      }
+      await store.updateScanRun(scan.id, {
+        status: ScanStatus.COMPLETED,
+        scanMode: ScanMode.HTTP_CHEERIO,
+        score: persisted.score,
+        grade: persisted.grade,
+        pagesScanned: 1,
+        durationMs,
+        summary: persisted.summary,
+        startedAt: report.startedAt,
+        completedAt: report.completedAt ?? new Date().toISOString(),
+      });
+
+      res.status(202).json({
+        id: scan.id,
+        shareSlug: scan.shareSlug,
+        domain,
+        status: ScanStatus.COMPLETED,
+        targetUrl: normalizedTargetLabel,
+        isPublic: scan.isPublic,
+        report,
+      });
+      return;
+    }
+
+    let validated;
+    try {
+      validated = await normalizeAndValidateUrl(target, { allowLocalScans });
+    } catch (err) {
+      if (err instanceof SsrfGuardError) {
+        res.status(400).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid target URL.' });
+      return;
+    }
+
+    const scan = await store.createScanRun({
+      targetUrl: validated.normalizedUrl,
+      triggerType: TriggerType.MANUAL,
+      projectId: projectId ?? null,
+      ownerId: authUser?.uid ?? req.user?.uid ?? null,
+      isPublic,
+    });
+
+    const job = {
+      scanId: scan.id,
+      shareSlug: scan.shareSlug,
+      targetUrl: validated.normalizedUrl,
+      allowLocalScans,
+      maxPages,
+      authHeaders,
+      probeMedia: probeMedia !== false,
+    };
+
+    if (process.env.VERCEL === '1') {
+      await scanQueue.enqueueAndWait(job);
+      const completed = await store.getScanByIdOrSlug(scan.id);
+      res.status(202).json({
+        id: scan.id,
+        shareSlug: scan.shareSlug,
+        domain: 'website',
+        status: completed?.status ?? scan.status,
+        targetUrl: scan.targetUrl,
+        isPublic: scan.isPublic,
+      });
+      return;
+    }
+
+    scanQueue.enqueue(job);
+    res.status(202).json({
+      id: scan.id,
+      shareSlug: scan.shareSlug,
+      domain: 'website',
+      status: scan.status,
+      targetUrl: scan.targetUrl,
+      isPublic: scan.isPublic,
+    });
+  });
+
+  router.get('/audits/:id', optionalAuth, async (req: AuthRequest, res: Response) => {
+    const idOrSlug = String(req.params.id || '');
+    const scan = await store.getScanByIdOrSlug(idOrSlug);
+    if (!scan) {
+      res.status(404).json({ error: 'Audit not found.' });
+      return;
+    }
+    if (!scan.isPublic) {
+      const authUser = await resolveAuthenticatedUserRecord(req);
+      const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+      if (!callerUid || callerUid !== scan.ownerId) {
+        res.status(403).json({ error: 'This audit report is private. Sign in as the owner to view it.' });
+        return;
+      }
+    }
+    res.json({
+      audit: scan,
+      report: scan.status === ScanStatus.COMPLETED ? extractOrBuildAuditReport(scan) : null,
+    });
+  });
+
+  router.get('/audits/:id/report', optionalAuth, async (req: AuthRequest, res: Response) => {
+    const idOrSlug = String(req.params.id || '');
+    const scan = await store.getScanByIdOrSlug(idOrSlug);
+    if (!scan) {
+      res.status(404).json({ error: 'Audit not found.' });
+      return;
+    }
+    if (!scan.isPublic) {
+      const authUser = await resolveAuthenticatedUserRecord(req);
+      const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+      if (!callerUid || callerUid !== scan.ownerId) {
+        res.status(403).json({ error: 'This audit report is private. Sign in as the owner to view it.' });
+        return;
+      }
+    }
+    if (scan.status === ScanStatus.FAILED) {
+      res.status(409).json({ error: scan.errorMessage || 'Audit execution failed; no successful report available.' });
+      return;
+    }
+    if (scan.status !== ScanStatus.COMPLETED) {
+      res.status(202).json({ status: scan.status, report: null });
+      return;
+    }
+    res.json({ report: extractOrBuildAuditReport(scan) });
+  });
+
+  router.get('/audits/:id/events', optionalAuth, async (req: AuthRequest, res: Response) => {
+    const idOrSlug = String(req.params.id || '');
+    const scan = await store.getScanByIdOrSlug(idOrSlug);
+    if (!scan) {
+      res.status(404).json({ error: 'Audit not found.' });
+      return;
+    }
+    if (!scan.isPublic) {
+      const authUser = await resolveAuthenticatedUserRecord(req);
+      const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+      if (!callerUid || callerUid !== scan.ownerId) {
+        res.status(403).json({ error: 'This audit stream is private.' });
+        return;
+      }
+    }
+    res.redirect(307, `/api/scans/${encodeURIComponent(scan.shareSlug)}/stream`);
+  });
+
+  router.post('/audits/:id/recheck', scanLimiter, optionalAuth, async (req: AuthRequest, res: Response) => {
+    const idOrSlug = String(req.params.id || '');
+    const existing = await store.getScanByIdOrSlug(idOrSlug);
+    if (!existing) {
+      res.status(404).json({ error: 'Original audit not found.' });
+      return;
+    }
+    if (!existing.isPublic) {
+      const authUser = await resolveAuthenticatedUserRecord(req);
+      const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+      if (!callerUid || callerUid !== existing.ownerId) {
+        res.status(403).json({ error: 'You do not have permission to recheck this private audit.' });
+        return;
+      }
+    }
+
+    const allowLocalForDemo = isLocalDemoFixtureUrl(existing.targetUrl, req);
+    const allowLocalScans = process.env.ALLOW_LOCAL_SCANS === 'true' || allowLocalForDemo;
+    let validated;
+    try {
+      validated = await normalizeAndValidateUrl(existing.targetUrl, { allowLocalScans });
+    } catch (err) {
+      if (err instanceof SsrfGuardError) {
+        res.status(400).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid target URL.' });
+      return;
+    }
+
+    const authUser = await resolveAuthenticatedUserRecord(req);
+    const limits = getPlanDefinition(authUser?.plan ?? PlanTier.AUDIT);
+    if (authUser) {
+      const monthlyUsed = await store.countMonthlyScansByOwner(authUser.uid);
+      if (monthlyUsed >= limits.monthlyScans) {
+        res.status(403).json({
+          error: `Monthly scan quota reached (${monthlyUsed}/${limits.monthlyScans}).`,
+          code: 'SCAN_QUOTA_EXCEEDED',
+        });
+        return;
+      }
+    }
+
+    const rerun = await store.createScanRun({
+      targetUrl: validated.normalizedUrl,
+      triggerType: TriggerType.MANUAL,
+      projectId: existing.projectId,
+      ownerId: authUser?.uid ?? req.user?.uid ?? null,
+      isPublic: existing.isPublic,
+    });
+
+    const job = {
+      scanId: rerun.id,
+      shareSlug: rerun.shareSlug,
+      targetUrl: validated.normalizedUrl,
+      allowLocalScans,
+      maxPages: limits.maxPagesPerScan,
+    };
+
+    if (process.env.VERCEL === '1') {
+      await scanQueue.enqueueAndWait(job);
+    } else {
+      scanQueue.enqueue(job);
+    }
+
+    res.status(202).json({
+      id: rerun.id,
+      shareSlug: rerun.shareSlug,
+      previousAuditId: existing.id,
+      status: rerun.status,
+      targetUrl: rerun.targetUrl,
+    });
+  });
+
+  router.post('/audits/:id/cancel', optionalAuth, async (req: AuthRequest, res: Response) => {
+    const idOrSlug = String(req.params.id || '');
+    const scan = await store.getScanByIdOrSlug(idOrSlug);
+    if (!scan) {
+      res.status(404).json({ error: 'Audit not found.' });
+      return;
+    }
+    if (scan.ownerId) {
+      const authUser = await resolveAuthenticatedUserRecord(req);
+      const callerUid = authUser?.uid ?? req.user?.uid ?? null;
+      if (!callerUid || callerUid !== scan.ownerId) {
+        res.status(403).json({ error: 'Only the audit owner can cancel this run.' });
+        return;
+      }
+    }
+    if (scan.status === ScanStatus.COMPLETED || scan.status === ScanStatus.FAILED) {
+      res.status(409).json({ error: 'Audit has already finished.' });
+      return;
+    }
+    await scanQueue.cancel(scan.id, scan.shareSlug);
+    res.json({ cancelled: true, id: scan.id, shareSlug: scan.shareSlug });
   });
 
   return router;

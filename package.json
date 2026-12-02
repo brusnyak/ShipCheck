@@ -3,6 +3,9 @@
   "private": true,
   "version": "1.0.0",
   "description": "Pre-Launch & Deploy QA Scanner with Dual-Mode Playwright/HTTP Engine, Deploy Webhooks, PR Action, and MCP Integration",
+  "bin": {
+    "shipcheck": "./bin/shipcheck.mjs"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/brusnyak/shipcheck.git"
@@ -11,14 +14,16 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build",
+    "build": "npm run build:cli && vite build",
+    "build:cli": "esbuild scripts/shipcheck-code.ts --bundle --platform=node --format=esm --packages=external --outfile=bin/shipcheck.mjs --banner:js=\"#!/usr/bin/env node\" && chmod +x bin/shipcheck.mjs",
     "start": "NODE_ENV=production tsx server.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist bin server.js",
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "mcp": "tsx mcp/shipcheck-mcp.ts",
+    "shipcheck": "node bin/shipcheck.mjs",
     "check:ship": "tsx scripts/shipcheck-code.ts .",
     "prisma:generate": "prisma generate --schema=backend/prisma/schema.prisma",
     "prisma:push": "prisma db push --schema=backend/prisma/schema.prisma"

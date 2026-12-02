@@ -1,7 +1,38 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { calculateScore } from '../backend/src/scanner/scoring.ts';
+import {
+  AUDIT_SCHEMA_VERSION,
+  consolidateFindings,
+  DEFAULT_POLICY_VERSION,
+  evaluateAuditVerdict,
+  exitCodeForVerdict,
+  formatVerdictLabel,
+  parseSarifToAuditData,
+  type AuditCheck,
+  type AuditReport,
+  type Evidence,
+  type Finding,
+  type GatePolicy,
+} from '../shared/auditCore.ts';
+import { buildWebsiteAuditReport } from '../backend/src/scanner/auditReportBridge.ts';
+import {
+  runAutomationAudit,
+  type AutomationWorkflowSpec,
+} from '../backend/src/scanner/automationEngine.ts';
+import {
+  parseBusinessOfferContent,
+  runBusinessAudit,
+  type BusinessSegment,
+  type BusinessStage,
+} from '../backend/src/scanner/businessEngine.ts';
+import { runDualModeAudit } from '../backend/src/scanner/engine.ts';
+import { composeCompleteLaunchAudit } from '../backend/src/scanner/launchEngine.ts';
 import { buildSarifReport } from '../backend/src/scanner/sarif.ts';
+import { calculateScore } from '../backend/src/scanner/scoring.ts';
+import { sanitizeAuthHeaders } from '../backend/src/security/headers.ts';
+import { runShipCheckEvalSuite } from '../eval/evalRunner.ts';
 import {
   IssueCategory,
   IssueSeverity,
@@ -16,12 +47,6 @@ import {
 type CliFormat = 'terminal' | 'json' | 'sarif' | 'markdown';
 type FailThreshold = 'none' | 'critical' | 'warning';
 
-interface CliOptions {
-  targetDir: string;
-  format: CliFormat;
-  failOn: FailThreshold;
-}
-
 interface StaticFinding extends ScanIssueInput {
   file: string;
   line: number;
@@ -31,6 +56,7 @@ const IGNORED_DIRS = new Set([
   'node_modules',
   '.git',
   'dist',
+  'bin',
   'build',
   '.next',
   'coverage',
@@ -38,6 +64,7 @@ const IGNORED_DIRS = new Set([
   'test-results',
   '.aistudio',
   '.vercel',
+  '.shipcheck',
 ]);
 
 const CODE_EXTENSIONS = new Set([
@@ -53,47 +80,6 @@ function maskValue(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length <= 12) return '****';
   return `${trimmed.slice(0, 8)}...${trimmed.slice(-4)}`;
-}
-
-function parseArgs(argv: string[]): CliOptions {
-  let targetDir = '.';
-  let format: CliFormat = 'terminal';
-  let failOn: FailThreshold = 'none';
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--format' && argv[i + 1]) {
-      const val = argv[i + 1] as CliFormat;
-      if (['terminal', 'json', 'sarif', 'markdown'].includes(val)) {
-        format = val;
-      }
-      i += 1;
-    } else if (arg.startsWith('--format=')) {
-      const val = arg.split('=')[1] as CliFormat;
-      if (['terminal', 'json', 'sarif', 'markdown'].includes(val)) {
-        format = val;
-      }
-    } else if (arg === '--fail-on' && argv[i + 1]) {
-      const val = argv[i + 1] as FailThreshold;
-      if (['none', 'critical', 'warning'].includes(val)) {
-        failOn = val;
-      }
-      i += 1;
-    } else if (arg.startsWith('--fail-on=')) {
-      const val = arg.split('=')[1] as FailThreshold;
-      if (['none', 'critical', 'warning'].includes(val)) {
-        failOn = val;
-      }
-    } else if (!arg.startsWith('-')) {
-      targetDir = arg;
-    }
-  }
-
-  return {
-    targetDir: path.resolve(process.cwd(), targetDir),
-    format,
-    failOn,
-  };
 }
 
 function collectFiles(rootDir: string): string[] {
@@ -129,10 +115,12 @@ function isTestOrScannerDefinition(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, '/');
   return (
     norm.startsWith('tests/') ||
+    norm.startsWith('eval/') ||
     norm.includes('.test.') ||
     norm.includes('.spec.') ||
     norm === 'backend/src/scanner/checks.ts' ||
-    norm === 'scripts/shipcheck-code.ts'
+    norm === 'scripts/shipcheck-code.ts' ||
+    norm === 'bin/shipcheck.mjs'
   );
 }
 
@@ -171,6 +159,43 @@ function detectRepoStack(rootDir: string, relFiles: string[]): string[] {
     stack.add('TypeScript');
   }
   return Array.from(stack).slice(0, 8);
+}
+
+export function computeTargetFingerprint(rootDir: string): string {
+  const hash = crypto.createHash('sha256');
+  try {
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const status = execFileSync('git', ['status', '--porcelain'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    hash.update(head);
+    hash.update('|');
+    hash.update(status);
+    if (status) {
+      const diff = execFileSync('git', ['diff'], {
+        cwd: rootDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 5 * 1024 * 1024,
+      });
+      hash.update('|');
+      hash.update(diff);
+    }
+    return `git:${head.slice(0, 12)}:${hash.digest('hex').slice(0, 12)}`;
+  } catch {
+    const files = collectFiles(rootDir).sort();
+    for (const file of files) {
+      const stat = fs.statSync(file);
+      hash.update(`${path.relative(rootDir, file)}:${stat.size}:${stat.mtimeMs}\n`);
+    }
+    return `fs:${hash.digest('hex').slice(0, 16)}`;
+  }
 }
 
 export function scanCodebaseDirectory(rootDir: string): {
@@ -250,7 +275,6 @@ export function scanCodebaseDirectory(rootDir: string): {
       hasHealthEndpoint = true;
     }
 
-    // 1. Secret leak rules (skip test fixtures and scanner rule definitions)
     if (!skipSecurityExamples) {
       for (const pattern of secretPatterns) {
         pattern.regex.lastIndex = 0;
@@ -279,7 +303,6 @@ export function scanCodebaseDirectory(rootDir: string): {
         }
       }
 
-      // 2. Dynamic eval / new Function
       const evalRegex = /\b(?:eval|new\s+Function)\s*\(/g;
       let evalMatch: RegExpExecArray | null;
       while ((evalMatch = evalRegex.exec(content)) !== null) {
@@ -303,7 +326,6 @@ export function scanCodebaseDirectory(rootDir: string): {
         break;
       }
 
-      // 3. Unsafe SQL string interpolation
       const sqlRegex = /(?:\$queryRawUnsafe|\$executeRawUnsafe|\.query\s*\(\s*`[^`]*\$\{)/g;
       const sqlMatch = sqlRegex.exec(content);
       if (sqlMatch) {
@@ -327,7 +349,6 @@ export function scanCodebaseDirectory(rootDir: string): {
         }
       }
 
-      // 4. dangerouslySetInnerHTML without obvious sanitization
       const xssIdx = content.indexOf('dangerouslySetInnerHTML');
       if (xssIdx !== -1 && !content.includes('DOMPurify')) {
         const lineNum = findLineNumber(content, xssIdx);
@@ -349,7 +370,6 @@ export function scanCodebaseDirectory(rootDir: string): {
         }
       }
 
-      // 5. Wildcard CORS + credentials
       if (
         /origin\s*:\s*['"`]\*['"`]/.test(content) &&
         /credentials\s*:\s*true/.test(content)
@@ -372,7 +392,6 @@ export function scanCodebaseDirectory(rootDir: string): {
       }
     }
 
-    // 6. Focused test left committed (.only)
     if (relPath.startsWith('tests/') || relPath.includes('.test.') || relPath.includes('.spec.')) {
       const onlyMatch = /\b(?:it|test|describe)\.only\s*\(/.exec(content);
       if (onlyMatch) {
@@ -394,7 +413,6 @@ export function scanCodebaseDirectory(rootDir: string): {
       }
     }
 
-    // 7. Empty catch blocks (zero statements and zero comments inside braces)
     if (!skipSecurityExamples) {
       const emptyCatchRegex = /catch\s*(?:\([^)]*\))?\s*\{\s*\}/g;
       const catchMatch = emptyCatchRegex.exec(content);
@@ -417,10 +435,132 @@ export function scanCodebaseDirectory(rootDir: string): {
           });
         }
       }
+
+      if (
+        /(?:stripe|billing|payment).{0,60}webhook|webhook.{0,60}(?:stripe|billing|payment)/i.test(content) &&
+        /(?:\.post\s*\(|export\s+async\s+function\s+POST)/.test(content) &&
+        /\b(?:req|request)\b/.test(content) &&
+        !/(?:constructEvent|stripe-signature|createHmac|timingSafeEqual|verifyWebhook)/i.test(content)
+      ) {
+        findings.push({
+          category: IssueCategory.SECURITY,
+          severity: IssueSeverity.CRITICAL,
+          title: 'Payment/billing webhook handler lacks signature verification',
+          description: `${relPath} defines a billing/payment webhook handler without stripe-signature, HMAC, or constructEvent verification.`,
+          remediation: 'Verify webhook signatures using the provider SDK (e.g., stripe.webhooks.constructEvent) or HMAC with crypto.timingSafeEqual.',
+          pageUrl: `${relPath}:1`,
+          file: relPath,
+          line: 1,
+          evidence: {
+            ruleId: 'code/unverified-webhook-signature',
+            confidence: 'medium',
+            isBlocker: true,
+          },
+        });
+      }
+
+      const publicDir = path.join(rootDir, 'public');
+      if (fs.existsSync(publicDir) && /\.(?:tsx|jsx|html)$/.test(relPath)) {
+        const staticMediaRefRegex = /<(?:video|audio|source)\b[^>]*\b(?:src|poster)=["'](\/(?:assets|media|videos|audio|images|img)\/[^"'?$]+)["']/gi;
+        let mMatch: RegExpExecArray | null;
+        while ((mMatch = staticMediaRefRegex.exec(content)) !== null) {
+          const assetUrlPath = mMatch[1];
+          const resolvedAsset = path.join(publicDir, assetUrlPath.replace(/^\/+/, ''));
+          if (!fs.existsSync(resolvedAsset)) {
+            const lineNum = findLineNumber(content, mMatch.index);
+            findings.push({
+              category: IssueCategory.BROKEN_ASSET,
+              severity: IssueSeverity.WARNING,
+              title: `Missing local static media asset: ${assetUrlPath}`,
+              description: `${relPath}:${lineNum} references "${assetUrlPath}" which does not exist under public/.`,
+              remediation: `Add the missing media file at public${assetUrlPath} or update the src attribute.`,
+              pageUrl: `${relPath}:${lineNum}`,
+              file: relPath,
+              line: lineNum,
+              evidence: {
+                ruleId: 'code/missing-local-media-asset',
+                confidence: 'high',
+              },
+            });
+            break;
+          }
+        }
+      }
     }
   }
 
-  // 8. React ErrorBoundary check
+  // Git-tracked .env file check & .gitignore check
+  try {
+    const trackedEnvOut = execFileSync(
+      'git',
+      ['ls-files', '--', '.env', '.env.*'],
+      { cwd: rootDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    ).trim();
+    const trackedSecrets = trackedEnvOut
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((s) => s && !/\.(?:example|sample|template)$/i.test(s));
+    if (trackedSecrets.length > 0) {
+      findings.push({
+        category: IssueCategory.SECURITY,
+        severity: IssueSeverity.CRITICAL,
+        title: `Environment secret file tracked in Git (${trackedSecrets[0]})`,
+        description: `${trackedSecrets.join(', ')} is committed to git history instead of ignored.`,
+        remediation: 'Remove the file from git index (git rm --cached), add .env* to .gitignore, and rotate exposed keys.',
+        pageUrl: trackedSecrets[0],
+        file: trackedSecrets[0],
+        line: 1,
+        evidence: {
+          ruleId: 'code/env-file-tracked-in-git',
+          confidence: 'high',
+          isBlocker: true,
+        },
+      });
+    } else {
+      passedChecks.push('No .env secret files tracked in Git');
+    }
+  } catch {
+    // Non-git directory; skip tracked check cleanly
+  }
+
+  // Lockfile reproducibility check when package.json declares dependencies
+  const pkgFilePath = path.join(rootDir, 'package.json');
+  if (fs.existsSync(pkgFilePath)) {
+    try {
+      const pkgJson = JSON.parse(fs.readFileSync(pkgFilePath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const hasDeps =
+        Object.keys(pkgJson.dependencies ?? {}).length > 0 ||
+        Object.keys(pkgJson.devDependencies ?? {}).length > 0;
+      if (hasDeps) {
+        const lockfiles = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
+        const hasLockfile = lockfiles.some((lf) => fs.existsSync(path.join(rootDir, lf)));
+        if (!hasLockfile) {
+          findings.push({
+            category: IssueCategory.NETWORK,
+            severity: IssueSeverity.WARNING,
+            title: 'Missing dependency lockfile (package-lock.json / pnpm-lock.yaml / yarn.lock)',
+            description: 'package.json declares dependencies without a lockfile, making CI/production installs non-deterministic.',
+            remediation: 'Commit a lockfile generated by npm, pnpm, yarn, or bun.',
+            pageUrl: 'package.json:1',
+            file: 'package.json',
+            line: 1,
+            evidence: {
+              ruleId: 'code/missing-lockfile',
+              confidence: 'high',
+            },
+          });
+        } else {
+          passedChecks.push('Deterministic dependency lockfile committed');
+        }
+      }
+    } catch {
+      // Ignore malformed package.json
+    }
+  }
+
   if (hasReactRoot && !hasErrorBoundary) {
     findings.push({
       category: IssueCategory.CONSOLE,
@@ -440,13 +580,12 @@ export function scanCodebaseDirectory(rootDir: string): {
     passedChecks.push('React ErrorBoundary protects root UI');
   }
 
-  // 9. Healthcheck endpoint check
   if (hasBackendServer && !hasHealthEndpoint) {
     findings.push({
       category: IssueCategory.NETWORK,
       severity: IssueSeverity.INFO,
       title: 'No /health or /api/health endpoint detected',
-      description: 'Express server does not expose a recognizable health check route for Render/Docker probes.',
+      description: 'Express server does not expose a recognizable health check route for container probes.',
       remediation: 'Add a lightweight GET /api/health endpoint returning HTTP 200.',
       pageUrl: 'backend/src/app.ts',
       file: 'backend/src/app.ts',
@@ -470,7 +609,6 @@ export function scanCodebaseDirectory(rootDir: string): {
     passedChecks.push('No .only() focused test traps committed');
   }
 
-  // Static code scan does not test live mobile viewport or SEO DOM tags directly
   const unassessedCategories = [IssueCategory.MOBILE, IssueCategory.SEO, IssueCategory.BROKEN_ASSET];
 
   const scored = calculateScore(findings, passedChecks, [], {
@@ -486,6 +624,383 @@ export function scanCodebaseDirectory(rootDir: string): {
     findings,
     summary: scored.summary,
   };
+}
+
+function buildDevelopmentAuditReport(
+  rootDir: string,
+  staticResult: ReturnType<typeof scanCodebaseDirectory>,
+  options: {
+    ingestFiles?: string[];
+    runNative?: boolean;
+    againstRef?: string;
+  } = {}
+): { report: AuditReport; legacy: ReturnType<typeof scanCodebaseDirectory> } {
+  const startedAt = new Date().toISOString();
+  const fingerprint = computeTargetFingerprint(rootDir);
+  const id = `audit_dev_${crypto.randomBytes(5).toString('hex')}`;
+  const evidence: Evidence[] = [
+    {
+      id: 'ev_static_scan',
+      kind: 'tool',
+      source: 'shipcheck-static-scanner',
+      capturedAt: startedAt,
+      locator: rootDir,
+      excerpt: `Scanned ${staticResult.filesScanned} source files (${staticResult.detectedStack.join(', ') || 'generic'}).`,
+      confidence: 'high',
+    },
+  ];
+
+  const rawFindings: Finding[] = staticResult.findings.map((f, idx) => {
+    const evId = `ev_static_f_${idx + 1}`;
+    const ruleId = String(f.evidence?.ruleId || `code/${f.category.toLowerCase()}`);
+    const confidence =
+      f.evidence?.confidence === 'low' || f.evidence?.confidence === 'medium'
+        ? f.evidence.confidence
+        : 'high';
+    const blocker =
+      typeof f.evidence?.isBlocker === 'boolean'
+        ? f.evidence.isBlocker
+        : f.severity === IssueSeverity.CRITICAL;
+
+    evidence.push({
+      id: evId,
+      kind: 'tool',
+      source: 'shipcheck-static-scanner',
+      capturedAt: startedAt,
+      locator: `${f.file}:${f.line}`,
+      excerpt: f.description.slice(0, 240),
+      confidence,
+    });
+
+    return {
+      id: `f_dev_${idx + 1}`,
+      ruleId,
+      domain: 'development',
+      title: f.title,
+      description: f.description,
+      severity:
+        f.severity === IssueSeverity.CRITICAL
+          ? 'critical'
+          : f.severity === IssueSeverity.WARNING
+            ? 'medium'
+            : 'info',
+      confidence,
+      blocker,
+      evidenceIds: [evId],
+      remediation: f.remediation,
+      verificationCriteria: [
+        `Fix ${ruleId} in ${f.file}:${f.line} and re-run shipcheck scan.`,
+      ],
+    };
+  });
+
+  const limitations: string[] = [];
+  const assumptions: string[] = [
+    'Static scanning did not execute untrusted repository code or lifecycle scripts.',
+  ];
+
+  if (options.againstRef) {
+    try {
+      const changed = execFileSync('git', ['diff', '--name-only', `${options.againstRef}...HEAD`], {
+        cwd: rootDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      evidence.push({
+        id: 'ev_git_diff',
+        kind: 'tool',
+        source: 'git-diff',
+        capturedAt: startedAt,
+        locator: `${options.againstRef}...HEAD`,
+        excerpt: `${changed.length} file(s) changed against ${options.againstRef}.`,
+        confidence: 'high',
+      });
+    } catch {
+      limitations.push(`Could not resolve git diff against ref "${options.againstRef}".`);
+    }
+  }
+
+  for (const sarifPath of options.ingestFiles ?? []) {
+    const resolved = path.resolve(process.cwd(), sarifPath);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`SARIF file not found: ${resolved}`);
+    }
+    const parsed = parseSarifToAuditData(JSON.parse(fs.readFileSync(resolved, 'utf8')), {
+      domain: 'development',
+      capturedAt: startedAt,
+    });
+    evidence.push(...parsed.evidence);
+    rawFindings.push(...parsed.findings);
+  }
+
+  const secretFindings = rawFindings.filter((f) => f.ruleId.includes('secret') || f.ruleId.includes('hardcoded') || f.ruleId.includes('private-key'));
+  const safetyFindings = rawFindings.filter((f) => f.blocker && !secretFindings.includes(f));
+
+  const checks: AuditCheck[] = [
+    {
+      id: 'dev/secret-scan',
+      title: 'Hardcoded secrets & public env boundary',
+      domain: 'development',
+      required: true,
+      status: secretFindings.length > 0 ? 'failed' : 'passed',
+      evidenceIds:
+        secretFindings.length > 0
+          ? secretFindings.flatMap((f) => f.evidenceIds)
+          : ['ev_static_scan'],
+    },
+    {
+      id: 'dev/static-safety',
+      title: 'Static security & reliability patterns',
+      domain: 'development',
+      required: true,
+      status: safetyFindings.length > 0 ? 'failed' : 'passed',
+      evidenceIds:
+        safetyFindings.length > 0
+          ? safetyFindings.flatMap((f) => f.evidenceIds)
+          : ['ev_static_scan'],
+    },
+  ];
+
+  // Native checks (typecheck + tests) ONLY run when explicitly opted-in via --with-native
+  if (options.runNative) {
+    const pkgPath = path.join(rootDir, 'package.json');
+    const pkgScripts = fs.existsSync(pkgPath)
+      ? (JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> }).scripts || {}
+      : {};
+
+    if (pkgScripts.lint) {
+      try {
+        execFileSync('npm', ['run', 'lint'], {
+          cwd: rootDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        evidence.push({
+          id: 'ev_native_typecheck',
+          kind: 'tool',
+          source: 'npm run lint',
+          capturedAt: new Date().toISOString(),
+          locator: 'package.json#scripts.lint',
+          excerpt: 'TypeScript check exited with code 0.',
+          confidence: 'high',
+        });
+        checks.push({
+          id: 'dev/typecheck',
+          title: 'Project TypeScript check',
+          domain: 'development',
+          required: true,
+          status: 'passed',
+          evidenceIds: ['ev_native_typecheck'],
+        });
+      } catch (err) {
+        const errOut = err instanceof Error ? err.message.slice(0, 240) : 'Typecheck failed';
+        evidence.push({
+          id: 'ev_native_typecheck_err',
+          kind: 'tool',
+          source: 'npm run lint',
+          capturedAt: new Date().toISOString(),
+          locator: 'package.json#scripts.lint',
+          excerpt: errOut,
+          confidence: 'high',
+        });
+        rawFindings.push({
+          id: 'f_dev_typecheck',
+          ruleId: 'dev/typecheck-failed',
+          domain: 'development',
+          title: 'Project typecheck failed',
+          description: errOut,
+          severity: 'critical',
+          confidence: 'high',
+          blocker: true,
+          evidenceIds: ['ev_native_typecheck_err'],
+          remediation: 'Resolve TypeScript errors reported by npm run lint.',
+          verificationCriteria: ['npm run lint exits with code 0.'],
+        });
+        checks.push({
+          id: 'dev/typecheck',
+          title: 'Project TypeScript check',
+          domain: 'development',
+          required: true,
+          status: 'failed',
+          evidenceIds: ['ev_native_typecheck_err'],
+        });
+      }
+    } else {
+      checks.push({
+        id: 'dev/typecheck',
+        title: 'Project TypeScript check',
+        domain: 'development',
+        required: false,
+        status: 'not_applicable',
+        evidenceIds: ['ev_static_scan'],
+      });
+    }
+
+    if (pkgScripts.test) {
+      try {
+        execFileSync('npm', ['test'], {
+          cwd: rootDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        evidence.push({
+          id: 'ev_native_test',
+          kind: 'tool',
+          source: 'npm test',
+          capturedAt: new Date().toISOString(),
+          locator: 'package.json#scripts.test',
+          excerpt: 'Test suite passed with exit code 0.',
+          confidence: 'high',
+        });
+        checks.push({
+          id: 'dev/test-suite',
+          title: 'Project automated test suite',
+          domain: 'development',
+          required: true,
+          status: 'passed',
+          evidenceIds: ['ev_native_test'],
+        });
+      } catch (err) {
+        const errOut = err instanceof Error ? err.message.slice(0, 240) : 'Test suite failed';
+        evidence.push({
+          id: 'ev_native_test_err',
+          kind: 'tool',
+          source: 'npm test',
+          capturedAt: new Date().toISOString(),
+          locator: 'package.json#scripts.test',
+          excerpt: errOut,
+          confidence: 'high',
+        });
+        rawFindings.push({
+          id: 'f_dev_test',
+          ruleId: 'dev/tests-failed',
+          domain: 'development',
+          title: 'Automated test suite failed',
+          description: errOut,
+          severity: 'critical',
+          confidence: 'high',
+          blocker: true,
+          evidenceIds: ['ev_native_test_err'],
+          remediation: 'Fix failing tests and re-run npm test.',
+          verificationCriteria: ['npm test exits with code 0.'],
+        });
+        checks.push({
+          id: 'dev/test-suite',
+          title: 'Project automated test suite',
+          domain: 'development',
+          required: true,
+          status: 'failed',
+          evidenceIds: ['ev_native_test_err'],
+        });
+      }
+    } else {
+      checks.push({
+        id: 'dev/test-suite',
+        title: 'Project automated test suite',
+        domain: 'development',
+        required: true,
+        status: 'unassessed',
+        evidenceIds: [],
+        reason: 'No test script found in package.json.',
+      });
+    }
+  } else {
+    limitations.push(
+      'Native typecheck and test suite were not executed in static-only mode; pass --with-native to run them with permission.'
+    );
+    checks.push(
+      {
+        id: 'dev/typecheck',
+        title: 'Project TypeScript check',
+        domain: 'development',
+        required: true,
+        status: 'unassessed',
+        evidenceIds: [],
+        reason: 'Skipped in static-only scan mode (pass --with-native).',
+      },
+      {
+        id: 'dev/test-suite',
+        title: 'Project automated test suite',
+        domain: 'development',
+        required: true,
+        status: 'unassessed',
+        evidenceIds: [],
+        reason: 'Skipped in static-only scan mode (pass --with-native).',
+      }
+    );
+  }
+
+  const evidenceMap = new Map(evidence.map((e) => [e.id, e]));
+  const findings = consolidateFindings(rawFindings, evidenceMap);
+  const verdict = evaluateAuditVerdict(checks, findings);
+  const completedAt = new Date().toISOString();
+
+  return {
+    report: {
+      schemaVersion: AUDIT_SCHEMA_VERSION,
+      id,
+      targetFingerprint: fingerprint,
+      domains: ['development'],
+      policyVersion: DEFAULT_POLICY_VERSION,
+      verdict,
+      checks,
+      findings,
+      evidence,
+      limitations,
+      assumptions,
+      startedAt,
+      completedAt,
+    },
+    legacy: staticResult,
+  };
+}
+
+function getLocalStoreDir(rootDir: string): string {
+  return path.join(rootDir, '.shipcheck');
+}
+
+interface StoredAuditEnvelope {
+  command: 'scan' | 'audit-website' | 'audit-business' | 'audit-automation' | 'audit-launch' | 'ingest';
+  target: string;
+  targetDir?: string;
+  meta?: {
+    segment?: BusinessSegment;
+    stage?: BusinessStage;
+    competitorUrls?: string[];
+    executeDrills?: boolean;
+    allowLocalScans?: boolean;
+    maxPages?: number;
+    probeMedia?: boolean;
+    devArg?: string;
+    webArg?: string;
+    bizArg?: string;
+    autoArg?: string;
+    notApplicable?: string[];
+  };
+  report: AuditReport;
+}
+
+function saveLocalAudit(rootDir: string, envelope: StoredAuditEnvelope): void {
+  const dir = getLocalStoreDir(rootDir);
+  const auditsDir = path.join(dir, 'audits');
+  fs.mkdirSync(auditsDir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'last-report.json'), JSON.stringify(envelope, null, 2));
+  fs.writeFileSync(
+    path.join(auditsDir, `${envelope.report.id}.json`),
+    JSON.stringify(envelope, null, 2)
+  );
+}
+
+function loadLocalAudit(rootDir: string, auditId?: string): StoredAuditEnvelope | null {
+  const dir = getLocalStoreDir(rootDir);
+  const filePath = auditId
+    ? path.join(dir, 'audits', `${path.basename(auditId)}.json`)
+    : path.join(dir, 'last-report.json');
+  if (!fs.existsSync(filePath)) return null;
+  return JSON.parse(fs.readFileSync(filePath, 'utf8')) as StoredAuditEnvelope;
 }
 
 function buildSyntheticScanRun(
@@ -513,9 +1028,9 @@ function buildSyntheticScanRun(
     ownerId: null,
     isPublic: false,
     targetUrl: `file://${targetDir}`,
+    status: ScanStatus.COMPLETED,
     triggerType: TriggerType.MANUAL,
     scanMode: ScanMode.HTTP_CHEERIO,
-    status: ScanStatus.COMPLETED,
     score: result.score,
     grade: result.grade as ScanRunRecord['grade'],
     pagesScanned: result.filesScanned,
@@ -529,101 +1044,845 @@ function buildSyntheticScanRun(
   };
 }
 
-function formatMarkdown(
-  targetDir: string,
-  result: ReturnType<typeof scanCodebaseDirectory>
-): string {
-  const verdict = result.summary.verdict ?? 'READY';
+function formatAuditReportMarkdown(report: AuditReport, targetLabel: string): string {
+  const passed = report.checks.filter((c) => c.status === 'passed').length;
+  const failed = report.checks.filter((c) => c.status === 'failed').length;
+  const unassessed = report.checks.filter((c) => c.status === 'unassessed' || c.status === 'error').length;
+
   const lines = [
-    `# ShipCheck Local Codebase Readiness Report`,
+    `# ShipCheck Audit Report (${report.domains.join(', ')})`,
     ``,
-    `- **Target:** \`${path.basename(targetDir)}\``,
-    `- **Verdict:** **${verdict}** (${result.score}/100, Grade **${result.grade}**)`,
-    `- **Files Scanned:** ${result.filesScanned}`,
-    `- **Detected Stack:** ${result.detectedStack.join(', ') || 'Generic Node/TS'}`,
-    `- **Coverage:** ${result.summary.assessmentCoverage?.assessedCategories ?? 0}/${result.summary.assessmentCoverage?.totalCategories ?? 6} categories assessed (runtime Mobile/SEO/Asset require live URL scan)`,
+    `- **Report ID:** \`${report.id}\``,
+    `- **Schema / Policy:** v${report.schemaVersion} / ${report.policyVersion}`,
+    `- **Target:** \`${targetLabel}\``,
+    `- **Fingerprint:** \`${report.targetFingerprint}\``,
+    `- **Verdict:** **${formatVerdictLabel(report.verdict)}**`,
+    `- **Checks:** ${passed} passed, ${failed} failed, ${unassessed} unassessed (${report.checks.length} total)`,
     ``,
   ];
 
-  if (result.findings.length === 0) {
-    lines.push('No static blockers or warnings found.');
+  if (report.findings.length === 0) {
+    lines.push('## Findings', '', 'No findings reported.');
   } else {
     lines.push('## Findings', '');
-    for (const f of result.findings) {
-      lines.push(`- **[${f.severity}]** \`${f.evidence?.ruleId}\` (${f.file}:${f.line}) — ${f.title}`);
+    for (const f of report.findings) {
+      lines.push(
+        `- **[${f.severity.toUpperCase()}${f.blocker ? ' · BLOCKER' : ''}]** \`${f.ruleId}\` — ${f.title}`
+      );
       lines.push(`  - ${f.description}`);
       lines.push(`  - *Fix:* ${f.remediation}`);
+    }
+  }
+
+  if (report.limitations.length > 0) {
+    lines.push('', '## Limitations', '');
+    for (const lim of report.limitations) {
+      lines.push(`- ${lim}`);
     }
   }
 
   return lines.join('\n');
 }
 
-function printTerminal(
-  targetDir: string,
-  result: ReturnType<typeof scanCodebaseDirectory>
-): void {
-  const verdictLabel =
-    result.summary.verdict === 'READY'
-      ? 'READY TO SHIP'
-      : result.summary.verdict === 'NEEDS_WORK'
-        ? 'NEEDS WORK'
-        : 'NOT READY';
+function printAuditReportTerminal(report: AuditReport, targetLabel: string): void {
+  const passed = report.checks.filter((c) => c.status === 'passed').length;
+  const failed = report.checks.filter((c) => c.status === 'failed').length;
+  const unassessed = report.checks.filter((c) => c.status === 'unassessed' || c.status === 'error').length;
 
-  console.log(`\nShipCheck Local Static Readiness — ${path.basename(targetDir)}`);
-  console.log(`Verdict: ${verdictLabel} | Score: ${result.score}/100 (Grade ${result.grade})`);
-  console.log(`Files scanned: ${result.filesScanned} | Stack: ${result.detectedStack.join(', ') || 'None detected'}`);
-  console.log(
-    `Blockers: ${result.summary.blockerCount ?? 0} | Critical: ${result.summary.criticalCount} | Warnings: ${result.summary.warningCount} | Info: ${result.summary.infoCount}`
-  );
+  console.log(`\nShipCheck Audit — ${targetLabel}`);
+  console.log(`Report ID: ${report.id} | Verdict: ${formatVerdictLabel(report.verdict)}`);
+  console.log(`Domains: ${report.domains.join(', ')} | Fingerprint: ${report.targetFingerprint}`);
+  console.log(`Checks: ${passed} passed · ${failed} failed · ${unassessed} unassessed`);
 
-  if (result.summary.categoryScores) {
-    console.log('\nCategories:');
-    for (const cat of result.summary.categoryScores) {
-      const scoreText = cat.status === 'unassessed' ? 'N/A (runtime URL only)' : `${cat.score}/100`;
-      console.log(`  - ${cat.category.padEnd(14)} ${scoreText}`);
-    }
+  console.log('\nChecks:');
+  for (const check of report.checks) {
+    const tag =
+      check.status === 'passed'
+        ? '[PASS]'
+        : check.status === 'failed'
+          ? '[FAIL]'
+          : check.status === 'not_applicable'
+            ? '[N/A ]'
+            : '[UNVR]';
+    console.log(`  ${tag} ${check.id}${check.reason ? ` — ${check.reason}` : ''}`);
   }
 
-  if (result.findings.length === 0) {
-    console.log('\nPassed checks:');
-    for (const check of result.summary.passedChecks) {
-      console.log(`  [PASS] ${check}`);
-    }
-    console.log('\n0 static security/reliability issues found.');
-  } else {
+  if (report.findings.length > 0) {
     console.log('\nFindings:');
-    for (const f of result.findings) {
-      console.log(`  [${f.severity}] ${f.file}:${f.line} (${f.evidence?.ruleId}) — ${f.title}`);
+    for (const f of report.findings) {
+      console.log(
+        `  [${f.severity.toUpperCase()}${f.blocker ? ':BLOCKER' : ''}] ${f.ruleId} — ${f.title}`
+      );
       console.log(`    ${f.description}`);
+    }
+  } else {
+    console.log('\n0 findings recorded.');
+  }
+
+  if (report.limitations.length > 0) {
+    console.log('\nLimitations:');
+    for (const lim of report.limitations) {
+      console.log(`  - ${lim}`);
     }
   }
   console.log('');
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]).endsWith('shipcheck-code.ts');
+function outputAuditReport(
+  report: AuditReport,
+  targetLabel: string,
+  format: CliFormat,
+  legacy?: ReturnType<typeof scanCodebaseDirectory>,
+  targetDir?: string
+): void {
+  if (format === 'json') {
+    console.log(JSON.stringify(report, null, 2));
+  } else if (format === 'sarif') {
+    if (legacy && targetDir) {
+      console.log(JSON.stringify(buildSarifReport(buildSyntheticScanRun(targetDir, legacy)), null, 2));
+    } else {
+      console.log(
+        JSON.stringify(
+          {
+            $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+            version: '2.1.0',
+            runs: [
+              {
+                tool: { driver: { name: 'ShipCheck', version: report.schemaVersion } },
+                invocations: [{ executionSuccessful: true, properties: { verdict: report.verdict } }],
+                results: report.findings.map((f) => ({
+                  ruleId: f.ruleId,
+                  level: f.severity === 'critical' || f.severity === 'high' ? 'error' : f.severity === 'info' ? 'note' : 'warning',
+                  message: { text: `${f.title}: ${f.description}` },
+                })),
+              },
+            ],
+          },
+          null,
+          2
+        )
+      );
+    }
+  } else if (format === 'markdown') {
+    console.log(formatAuditReportMarkdown(report, targetLabel));
+  } else {
+    printAuditReportTerminal(report, targetLabel);
+  }
+}
+
+function extractFlagValue(argv: string[], flag: string): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === flag && argv[i + 1]) return argv[i + 1];
+    if (arg.startsWith(`${flag}=`)) return arg.slice(flag.length + 1);
+  }
+  return undefined;
+}
+
+function extractAllFlagValues(argv: string[], flag: string): string[] {
+  const values: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === flag && argv[i + 1]) {
+      values.push(argv[i + 1]);
+    } else if (arg.startsWith(`${flag}=`)) {
+      values.push(arg.slice(flag.length + 1));
+    }
+  }
+  return values;
+}
+
+function parseHeaderFlags(values: string[]): Record<string, string> | undefined {
+  if (values.length === 0) return undefined;
+  const raw: Record<string, string> = {};
+  for (const item of values) {
+    const idx = item.indexOf(':');
+    if (idx > 0) {
+      const key = item.slice(0, idx).trim();
+      const val = item.slice(idx + 1).trim();
+      if (key && val) raw[key] = val;
+    }
+  }
+  return sanitizeAuthHeaders(raw);
+}
+
+function extractPositionalArgs(argv: string[]): string[] {
+  const valueFlags = new Set([
+    '--format',
+    '--fail-on',
+    '--against',
+    '--policy',
+    '--ingest',
+    '--max-pages',
+    '--auth-header',
+    '--competitor',
+    '--segment',
+    '--stage',
+    '--dev',
+    '--web',
+    '--biz',
+    '--auto',
+    '--not-applicable',
+  ]);
+  const positionals: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (valueFlags.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    positionals.push(arg);
+  }
+  return positionals;
+}
+
+function printHelp(): void {
+  console.log(`ShipCheck CLI — Evidence-First Verification Gate (Schema v${AUDIT_SCHEMA_VERSION})
+
+Quick Start:
+  npx .                         Static repo audit (safe; never runs repo scripts)
+  npx . --with-native           Full repo audit + lint/test suite
+  npx . https://your-app.com    Live website, video/audio & Web Vitals runtime audit
+  npx . eval                    Run 16-case ground-truth verification eval suite
+  shipcheck .                   Run anywhere after "npm link"
+
+Commands:
+  shipcheck scan [dir] [--with-native] [--ingest <sarif>] [--format terminal|json|markdown|sarif]
+  shipcheck verify --against <git-ref> [--with-native] [--format terminal|json|markdown]
+  shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--format terminal|json|markdown|sarif]
+  shipcheck audit business <offer.md|offer.json|url> [--competitor <url>] [--segment smb|mid_market|enterprise] [--stage launched|prelaunch] [--allow-local]
+  shipcheck audit automation <workflow.json> [--execute-drills] [--allow-local]
+  shipcheck audit launch <target> [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
+  shipcheck eval [--format terminal|json]
+  shipcheck ingest <sarif-file> [--format terminal|json|markdown]
+  shipcheck gate [--policy release|standard|strict] [audit-id]
+  shipcheck report [--format terminal|json|markdown|sarif] [audit-id]
+  shipcheck recheck [audit-id] [--with-native] [--execute-drills] [--format terminal|json|markdown]
+
+Exit codes:
+  0  Policy passed (READY or allowed NEEDS WORK)
+  1  Blocked (confirmed blocker or failed mandatory check)
+  2  Usage error or invalid target
+  3  Execution error
+  4  Insufficient evidence (UNVERIFIED or stale fingerprint)
+`);
+}
+
+function loadJsonReportOrNull(filePath: string): AuditReport | null {
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+    schemaVersion?: string;
+    checks?: unknown;
+    report?: AuditReport;
+  };
+  if (parsed?.report && typeof parsed.report === 'object' && Array.isArray(parsed.report.checks)) {
+    return parsed.report;
+  }
+  if (parsed?.schemaVersion && Array.isArray(parsed.checks)) {
+    return parsed as unknown as AuditReport;
+  }
+  return null;
+}
+
+async function runCli(argv: string[]): Promise<number> {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    printHelp();
+    return 0;
+  }
+
+  const format = (extractFlagValue(argv, '--format') || 'terminal') as CliFormat;
+  if (!['terminal', 'json', 'markdown', 'sarif'].includes(format)) {
+    console.error(`Unsupported format: ${format}`);
+    return 2;
+  }
+
+  const failOn = (extractFlagValue(argv, '--fail-on') || 'none') as FailThreshold;
+  const runNative = argv.includes('--with-native');
+  const executeDrills = argv.includes('--execute-drills');
+  const allowLocalScans = argv.includes('--allow-local') || process.env.ALLOW_LOCAL_SCANS === 'true';
+  const probeMedia = !argv.includes('--no-media');
+  const authHeaders = parseHeaderFlags(extractAllFlagValues(argv, '--auth-header'));
+  const saveEnabled = !argv.includes('--no-save');
+  const ingestFiles = extractAllFlagValues(argv, '--ingest');
+  const positionals = extractPositionalArgs(argv);
+
+  const knownSubcommands = new Set([
+    'scan',
+    'verify',
+    'audit',
+    'eval',
+    'ingest',
+    'gate',
+    'report',
+    'recheck',
+  ]);
+  const firstPos = positionals[0];
+  let subcommand = 'scan';
+  let args = positionals;
+
+  if (firstPos && (firstPos.startsWith('http://') || firstPos.startsWith('https://'))) {
+    subcommand = 'audit';
+    args = ['website', firstPos, ...positionals.slice(1)];
+  } else if (firstPos && (firstPos.endsWith('.sarif') || firstPos.endsWith('.sarif.json'))) {
+    subcommand = 'ingest';
+    args = positionals;
+  } else if (firstPos && knownSubcommands.has(firstPos)) {
+    subcommand = firstPos;
+    args = positionals.slice(1);
+  }
+
+  if (subcommand === 'eval') {
+    try {
+      const summary = await runShipCheckEvalSuite();
+      if (format === 'json') {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        console.log(`\nShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
+        console.log(
+          `Cases: ${summary.passedCases}/${summary.totalCases} passed | Verdict Accuracy: ${summary.verdictAccuracyPct}% | False Ready: ${summary.falseReadyCount} | Blocker Recall: ${summary.blockerRecallPct}% | Time: ${summary.totalDurationMs}ms\n`
+        );
+        for (const r of summary.results) {
+          const tag = r.passed ? '[PASS]' : '[FAIL]';
+          console.log(
+            `  ${tag} ${r.id} (${r.domain}) -> ${r.actualVerdict} (expected ${r.expectedVerdict}, ${r.durationMs}ms)${r.notes ? ` — ${r.notes}` : ''}`
+          );
+        }
+        console.log('');
+      }
+      return summary.verdictAccuracyPct === 100 && summary.falseReadyCount === 0 ? 0 : 1;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : 'Eval suite execution failed.');
+      return 3;
+    }
+  }
+
+  if (subcommand === 'scan' || subcommand === 'verify') {
+    const targetDir = path.resolve(process.cwd(), args[0] || '.');
+    if (!fs.existsSync(targetDir)) {
+      console.error(`Target directory does not exist: ${targetDir}`);
+      return 2;
+    }
+    const againstRef = extractFlagValue(argv, '--against');
+    if (subcommand === 'verify' && !againstRef) {
+      console.error('Usage: shipcheck verify --against <git-ref>');
+      return 2;
+    }
+
+    const staticResult = scanCodebaseDirectory(targetDir);
+    const { report, legacy } = buildDevelopmentAuditReport(targetDir, staticResult, {
+      ingestFiles,
+      runNative,
+      againstRef,
+    });
+
+    if (saveEnabled) {
+      saveLocalAudit(targetDir, {
+        command: 'scan',
+        target: targetDir,
+        targetDir,
+        report,
+      });
+    }
+
+    outputAuditReport(report, path.basename(targetDir), format, legacy, targetDir);
+
+    if (failOn === 'critical' || failOn === 'warning') {
+      const hasCritical = report.findings.some((f) => f.blocker || f.severity === 'critical');
+      const hasWarning = report.findings.some((f) => f.severity === 'medium' || f.severity === 'high');
+      if (hasCritical || (failOn === 'warning' && hasWarning)) {
+        return 1;
+      }
+      return 0;
+    }
+
+    return exitCodeForVerdict(report.verdict, { findings: report.findings });
+  }
+
+  if (subcommand === 'audit') {
+    const domain = args[0];
+    const target = args[1];
+    if (!domain || !target) {
+      console.error('Usage: shipcheck audit <website|development|business|automation|launch> <target>');
+      return 2;
+    }
+
+    if (domain === 'development') {
+      const targetDir = path.resolve(process.cwd(), target);
+      if (!fs.existsSync(targetDir)) {
+        console.error(`Target directory does not exist: ${targetDir}`);
+        return 2;
+      }
+      const staticResult = scanCodebaseDirectory(targetDir);
+      const { report, legacy } = buildDevelopmentAuditReport(targetDir, staticResult, {
+        ingestFiles,
+        runNative,
+      });
+      if (saveEnabled) {
+        saveLocalAudit(process.cwd(), { command: 'scan', target: targetDir, targetDir, report });
+      }
+      outputAuditReport(report, path.basename(targetDir), format, legacy, targetDir);
+      return exitCodeForVerdict(report.verdict, { findings: report.findings });
+    }
+
+    if (domain === 'business') {
+      try {
+        const competitorFlags = extractAllFlagValues(argv, '--competitor');
+        const segmentFlag = extractFlagValue(argv, '--segment') as BusinessSegment | undefined;
+        const stageFlag = extractFlagValue(argv, '--stage') as BusinessStage | undefined;
+        let bizInput;
+        if (/^https?:\/\//i.test(target)) {
+          bizInput = {
+            targetLabel: target,
+            offerUrl: target,
+          };
+        } else {
+          const resolved = path.resolve(process.cwd(), target);
+          if (!fs.existsSync(resolved)) {
+            console.error(`Business offer file not found: ${resolved}`);
+            return 2;
+          }
+          bizInput = parseBusinessOfferContent(fs.readFileSync(resolved, 'utf8'), path.basename(resolved));
+        }
+
+        const mergedCompetitors =
+          competitorFlags.length > 0
+            ? [...(bizInput.competitorUrls ?? []), ...competitorFlags]
+            : bizInput.competitorUrls;
+
+        const report = await runBusinessAudit({
+          ...bizInput,
+          stage: stageFlag || bizInput.stage,
+          segment: segmentFlag || bizInput.segment,
+          competitorUrls: mergedCompetitors,
+          allowLocalScans,
+          authHeaders,
+        });
+
+        if (saveEnabled) {
+          saveLocalAudit(process.cwd(), {
+            command: 'audit-business',
+            target,
+            meta: {
+              stage: stageFlag || bizInput.stage,
+              segment: segmentFlag || bizInput.segment,
+              competitorUrls: mergedCompetitors,
+              allowLocalScans,
+            },
+            report,
+          });
+        }
+        outputAuditReport(report, target, format);
+        return exitCodeForVerdict(report.verdict, { findings: report.findings });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : 'Business audit execution failed.');
+        return 3;
+      }
+    }
+
+    if (domain === 'automation') {
+      try {
+        const resolved = path.resolve(process.cwd(), target);
+        if (!fs.existsSync(resolved)) {
+          console.error(`Automation workflow JSON file not found: ${resolved}`);
+          return 2;
+        }
+        const workflow = JSON.parse(fs.readFileSync(resolved, 'utf8')) as AutomationWorkflowSpec;
+        const report = await runAutomationAudit({
+          targetLabel: workflow.name || path.basename(resolved),
+          workflow,
+          executeDrills,
+          allowLocalScans,
+        });
+
+        if (saveEnabled) {
+          saveLocalAudit(process.cwd(), {
+            command: 'audit-automation',
+            target: resolved,
+            meta: { executeDrills, allowLocalScans },
+            report,
+          });
+        }
+        outputAuditReport(report, workflow.name || path.basename(resolved), format);
+        return exitCodeForVerdict(report.verdict, { findings: report.findings });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : 'Automation audit execution failed.');
+        return 3;
+      }
+    }
+
+    if (domain === 'launch') {
+      try {
+        const domainReports: AuditReport[] = [];
+        const devArg = extractFlagValue(argv, '--dev') ?? (!/^https?:\/\//i.test(target) && fs.existsSync(path.resolve(process.cwd(), target)) && fs.statSync(path.resolve(process.cwd(), target)).isDirectory() ? target : undefined);
+        const webArg = extractFlagValue(argv, '--web') ?? (/^https?:\/\//i.test(target) ? target : undefined);
+        const bizArg = extractFlagValue(argv, '--biz');
+        const autoArg = extractFlagValue(argv, '--auto');
+        const notApplicable = extractAllFlagValues(argv, '--not-applicable')
+          .flatMap((v) => v.split(','))
+          .map((s) => s.trim())
+          .filter((s): s is 'development' | 'website' | 'business' | 'automation' =>
+            ['development', 'website', 'business', 'automation'].includes(s)
+          );
+        const maxPages = Number(extractFlagValue(argv, '--max-pages')) || 3;
+
+        if (devArg) {
+          const resolvedDev = path.resolve(process.cwd(), devArg);
+          if (fs.statSync(resolvedDev).isFile()) {
+            const loaded = loadJsonReportOrNull(resolvedDev);
+            if (loaded) domainReports.push(loaded);
+          } else {
+            const staticRes = scanCodebaseDirectory(resolvedDev);
+            domainReports.push(
+              buildDevelopmentAuditReport(resolvedDev, staticRes, { ingestFiles, runNative }).report
+            );
+          }
+        }
+
+        if (webArg) {
+          if (/^https?:\/\//i.test(webArg)) {
+            const webStart = new Date().toISOString();
+            const webOut = await runDualModeAudit(webArg, {
+              allowLocalScans,
+              maxPages,
+              authHeaders,
+              probeMedia,
+            });
+            domainReports.push(
+              buildWebsiteAuditReport({
+                id: `audit_web_${crypto.randomBytes(5).toString('hex')}`,
+                targetUrl: webArg,
+                scanMode: webOut.scanMode,
+                issues: webOut.issues,
+                summary: webOut.summary,
+                pagesScanned: webOut.pagesScanned,
+                maxPages,
+                startedAt: webStart,
+                completedAt: new Date().toISOString(),
+              })
+            );
+          } else {
+            const loaded = loadJsonReportOrNull(path.resolve(process.cwd(), webArg));
+            if (loaded) domainReports.push(loaded);
+          }
+        }
+
+        if (bizArg) {
+          if (/^https?:\/\//i.test(bizArg)) {
+            domainReports.push(
+              await runBusinessAudit({ targetLabel: bizArg, offerUrl: bizArg, allowLocalScans, authHeaders })
+            );
+          } else {
+            const resolvedBiz = path.resolve(process.cwd(), bizArg);
+            const rawBiz = fs.readFileSync(resolvedBiz, 'utf8');
+            const loaded = resolvedBiz.endsWith('.json') ? loadJsonReportOrNull(resolvedBiz) : null;
+            if (loaded) {
+              domainReports.push(loaded);
+            } else {
+              domainReports.push(
+                await runBusinessAudit({
+                  ...parseBusinessOfferContent(rawBiz, path.basename(resolvedBiz)),
+                  allowLocalScans,
+                  authHeaders,
+                })
+              );
+            }
+          }
+        }
+
+        if (autoArg) {
+          const resolvedAuto = path.resolve(process.cwd(), autoArg);
+          const loaded = loadJsonReportOrNull(resolvedAuto);
+          if (loaded) {
+            domainReports.push(loaded);
+          } else {
+            const workflow = JSON.parse(fs.readFileSync(resolvedAuto, 'utf8')) as AutomationWorkflowSpec;
+            domainReports.push(
+              await runAutomationAudit({
+                targetLabel: workflow.name || path.basename(resolvedAuto),
+                workflow,
+                executeDrills,
+                allowLocalScans,
+              })
+            );
+          }
+        }
+
+        const report = composeCompleteLaunchAudit({
+          targetLabel: target,
+          domainReports,
+          notApplicableDomains: notApplicable,
+        });
+
+        if (saveEnabled) {
+          saveLocalAudit(process.cwd(), {
+            command: 'audit-launch',
+            target,
+            meta: {
+              devArg,
+              webArg,
+              bizArg,
+              autoArg,
+              notApplicable,
+              maxPages,
+              probeMedia,
+              executeDrills,
+              allowLocalScans,
+            },
+            report,
+          });
+        }
+        outputAuditReport(report, target, format);
+        return exitCodeForVerdict(report.verdict, { findings: report.findings });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : 'Complete launch audit failed.');
+        return 3;
+      }
+    }
+
+    if (domain !== 'website') {
+      console.error(`Unknown audit domain "${domain}".`);
+      return 2;
+    }
+
+    const startedAt = new Date().toISOString();
+    const maxPages = Number(extractFlagValue(argv, '--max-pages')) || 3;
+    try {
+      const auditOut = await runDualModeAudit(target, {
+        allowLocalScans,
+        maxPages,
+        authHeaders,
+        probeMedia,
+      });
+      const completedAt = new Date().toISOString();
+      const id = `audit_web_${crypto.randomBytes(5).toString('hex')}`;
+      const report = buildWebsiteAuditReport({
+        id,
+        targetUrl: target,
+        scanMode: auditOut.scanMode,
+        issues: auditOut.issues,
+        summary: auditOut.summary,
+        pagesScanned: auditOut.pagesScanned,
+        maxPages,
+        startedAt,
+        completedAt,
+      });
+
+      if (saveEnabled) {
+        saveLocalAudit(process.cwd(), {
+          command: 'audit-website',
+          target,
+          meta: { maxPages, probeMedia, allowLocalScans },
+          report,
+        });
+      }
+
+      outputAuditReport(report, target, format);
+      return exitCodeForVerdict(report.verdict, { findings: report.findings });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : 'Website audit execution failed.');
+      return 3;
+    }
+  }
+
+  if (subcommand === 'ingest') {
+    const sarifFile = args[0];
+    if (!sarifFile) {
+      console.error('Usage: shipcheck ingest <path-to-sarif.json>');
+      return 2;
+    }
+    const resolved = path.resolve(process.cwd(), sarifFile);
+    if (!fs.existsSync(resolved)) {
+      console.error(`SARIF file not found: ${resolved}`);
+      return 2;
+    }
+    const startedAt = new Date().toISOString();
+    const parsed = parseSarifToAuditData(JSON.parse(fs.readFileSync(resolved, 'utf8')), {
+      domain: 'development',
+      capturedAt: startedAt,
+    });
+    const checks: AuditCheck[] = [
+      {
+        id: 'dev/external-sarif',
+        title: `External SARIF (${parsed.toolName})`,
+        domain: 'development',
+        required: true,
+        status: !parsed.executionSuccessful
+          ? 'error'
+          : parsed.findings.some((f) => f.blocker)
+            ? 'failed'
+            : 'passed',
+        evidenceIds: parsed.evidence.map((e) => e.id),
+      },
+    ];
+    const report: AuditReport = {
+      schemaVersion: AUDIT_SCHEMA_VERSION,
+      id: `audit_sarif_${crypto.randomBytes(5).toString('hex')}`,
+      targetFingerprint: computeTargetFingerprint(process.cwd()),
+      domains: ['development'],
+      policyVersion: DEFAULT_POLICY_VERSION,
+      verdict: evaluateAuditVerdict(checks, parsed.findings),
+      checks,
+      findings: parsed.findings,
+      evidence: parsed.evidence,
+      limitations: ['Report derived solely from ingested external SARIF artifact.'],
+      assumptions: [],
+      startedAt,
+      completedAt: new Date().toISOString(),
+    };
+
+    if (saveEnabled) {
+      saveLocalAudit(process.cwd(), {
+        command: 'ingest',
+        target: resolved,
+        targetDir: process.cwd(),
+        report,
+      });
+    }
+
+    outputAuditReport(report, path.basename(resolved), format);
+    return exitCodeForVerdict(report.verdict, { findings: report.findings });
+  }
+
+  if (subcommand === 'gate') {
+    const policy = (extractFlagValue(argv, '--policy') || 'release') as GatePolicy;
+    if (!['release', 'standard', 'strict'].includes(policy)) {
+      console.error(`Unknown policy "${policy}". Expected release, standard, or strict.`);
+      return 2;
+    }
+    const stored = loadLocalAudit(process.cwd(), args[0]);
+    if (!stored) {
+      console.error('No saved audit report found. Run "shipcheck scan ." or "shipcheck audit website <url>" first.');
+      return 4;
+    }
+
+    let stale = false;
+    if (stored.command === 'scan' && stored.targetDir) {
+      const currentFingerprint = computeTargetFingerprint(stored.targetDir);
+      if (currentFingerprint !== stored.report.targetFingerprint) {
+        stale = true;
+      }
+    }
+
+    const effectiveVerdict = evaluateAuditVerdict(stored.report.checks, stored.report.findings, {
+      stale,
+    });
+    const gateReport: AuditReport = {
+      ...stored.report,
+      verdict: effectiveVerdict,
+      limitations: stale
+        ? [
+            ...stored.report.limitations,
+            'Target files changed after verification; cached evidence has been invalidated.',
+          ]
+        : stored.report.limitations,
+    };
+
+    outputAuditReport(gateReport, stored.target, format);
+    return exitCodeForVerdict(effectiveVerdict, { policy, findings: gateReport.findings });
+  }
+
+  if (subcommand === 'report') {
+    const stored = loadLocalAudit(process.cwd(), args[0]);
+    if (!stored) {
+      console.error('No saved audit report found in .shipcheck/.');
+      return 4;
+    }
+    outputAuditReport(stored.report, stored.target, format);
+    return exitCodeForVerdict(stored.report.verdict, { findings: stored.report.findings });
+  }
+
+  if (subcommand === 'recheck') {
+    const stored = loadLocalAudit(process.cwd(), args[0]);
+    if (!stored) {
+      console.error('No prior audit found to recheck.');
+      return 4;
+    }
+    const extraFlags = argv.filter((a) => a.startsWith('-'));
+    if (stored.command === 'scan' && stored.targetDir) {
+      const staticResult = scanCodebaseDirectory(stored.targetDir);
+      const { report, legacy } = buildDevelopmentAuditReport(stored.targetDir, staticResult, {
+        ingestFiles,
+        runNative,
+      });
+      if (saveEnabled) {
+        saveLocalAudit(stored.targetDir, { ...stored, report });
+      }
+      outputAuditReport(report, path.basename(stored.targetDir), format, legacy, stored.targetDir);
+      return exitCodeForVerdict(report.verdict, { findings: report.findings });
+    }
+    if (stored.command === 'audit-website') {
+      const recheckArgv = ['audit', 'website', stored.target];
+      if (stored.meta?.maxPages) recheckArgv.push('--max-pages', String(stored.meta.maxPages));
+      if (stored.meta?.allowLocalScans) recheckArgv.push('--allow-local');
+      if (stored.meta?.probeMedia === false) recheckArgv.push('--no-media');
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
+    }
+    if (stored.command === 'audit-business') {
+      const recheckArgv = ['audit', 'business', stored.target];
+      if (stored.meta?.segment) recheckArgv.push('--segment', stored.meta.segment);
+      if (stored.meta?.stage) recheckArgv.push('--stage', stored.meta.stage);
+      if (stored.meta?.allowLocalScans) recheckArgv.push('--allow-local');
+      for (const comp of stored.meta?.competitorUrls ?? []) {
+        recheckArgv.push('--competitor', comp);
+      }
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
+    }
+    if (stored.command === 'audit-automation') {
+      const recheckArgv = ['audit', 'automation', stored.target];
+      if (stored.meta?.executeDrills) recheckArgv.push('--execute-drills');
+      if (stored.meta?.allowLocalScans) recheckArgv.push('--allow-local');
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
+    }
+    if (stored.command === 'audit-launch') {
+      const recheckArgv = ['audit', 'launch', stored.target];
+      if (stored.meta?.devArg) recheckArgv.push('--dev', stored.meta.devArg);
+      if (stored.meta?.webArg) recheckArgv.push('--web', stored.meta.webArg);
+      if (stored.meta?.bizArg) recheckArgv.push('--biz', stored.meta.bizArg);
+      if (stored.meta?.autoArg) recheckArgv.push('--auto', stored.meta.autoArg);
+      if (stored.meta?.notApplicable?.length) {
+        recheckArgv.push('--not-applicable', stored.meta.notApplicable.join(','));
+      }
+      if (stored.meta?.maxPages) recheckArgv.push('--max-pages', String(stored.meta.maxPages));
+      if (stored.meta?.probeMedia === false) recheckArgv.push('--no-media');
+      if (stored.meta?.executeDrills) recheckArgv.push('--execute-drills');
+      if (stored.meta?.allowLocalScans) recheckArgv.push('--allow-local');
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
+    }
+    console.error(`Cannot automatically recheck "${stored.command}" audit without source tool re-run.`);
+    return 2;
+  }
+
+  printHelp();
+  return 2;
+}
+
+const resolvedArgv1 = process.argv[1]
+  ? (() => {
+      try {
+        return fs.realpathSync(process.argv[1]);
+      } catch {
+        return path.resolve(process.argv[1]);
+      }
+    })()
+  : '';
+
+const isMain =
+  process.env.VITEST !== 'true' &&
+  (resolvedArgv1.endsWith('shipcheck-code.ts') ||
+    resolvedArgv1.endsWith('shipcheck.mjs') ||
+    path.basename(resolvedArgv1) === 'shipcheck');
 
 if (isMain) {
-  const opts = parseArgs(process.argv.slice(2));
-  const result = scanCodebaseDirectory(opts.targetDir);
-
-  if (opts.format === 'json') {
-    console.log(JSON.stringify(result, null, 2));
-  } else if (opts.format === 'sarif') {
-    const sarif = buildSarifReport(buildSyntheticScanRun(opts.targetDir, result));
-    console.log(JSON.stringify(sarif, null, 2));
-  } else if (opts.format === 'markdown') {
-    console.log(formatMarkdown(opts.targetDir, result));
-  } else {
-    printTerminal(opts.targetDir, result);
-  }
-
-  const hasCritical = result.summary.criticalCount > 0 || (result.summary.blockerCount ?? 0) > 0;
-  const hasWarning = result.summary.warningCount > 0;
-  if (opts.failOn === 'critical' && hasCritical) {
-    process.exit(1);
-  }
-  if (opts.failOn === 'warning' && (hasCritical || hasWarning)) {
-    process.exit(1);
-  }
+  runCli(process.argv.slice(2))
+    .then((code) => {
+      process.exit(code);
+    })
+    .catch((err) => {
+      console.error(err instanceof Error ? err.message : 'ShipCheck CLI error');
+      process.exit(3);
+    });
 }

@@ -44,8 +44,10 @@ export enum SubscriptionStatus {
   CANCELED = 'CANCELED',
 }
 
+import type { AuditReport } from '../../shared/auditCore.ts';
+
 export type LaunchGrade = 'A' | 'B' | 'C' | 'D' | 'F';
-export type ShipVerdict = 'READY' | 'NEEDS_WORK' | 'NOT_READY';
+export type ShipVerdict = 'READY' | 'NEEDS_WORK' | 'NOT_READY' | 'UNVERIFIED';
 export type ConfidenceLevel = 'high' | 'medium' | 'low';
 export type CategoryStatus = 'assessed' | 'unassessed';
 
@@ -96,6 +98,74 @@ export interface ScreenshotEvidence {
   caption?: string;
 }
 
+export interface MediaProbeItem {
+  kind: 'video' | 'audio' | 'stream';
+  src: string;
+  pageUrl: string;
+  status: number | null;
+  contentType: string | null;
+  acceptRanges: boolean;
+  corsAllowed: boolean | null;
+  hasControls?: boolean;
+  autoplay?: boolean;
+  muted?: boolean;
+  hasCaptions?: boolean;
+  posterUrl?: string | null;
+  posterOk?: boolean | null;
+  readyState?: number | null;
+  networkState?: number | null;
+  mediaError?: string | null;
+  videoWidth?: number | null;
+  videoHeight?: number | null;
+  durationSec?: number | null;
+  playable: boolean;
+  warnings: string[];
+}
+
+export interface MediaAuditSummary {
+  videoCount: number;
+  audioCount: number;
+  streamCount: number;
+  brokenCount: number;
+  autoplayBlockedRiskCount: number;
+  missingCaptionsCount: number;
+  corsRestrictedCount: number;
+  insecureMediaDevicesContext: boolean;
+  items: MediaProbeItem[];
+}
+
+export interface WebVitalsSummary {
+  ttfbMs: number | null;
+  fcpMs: number | null;
+  lcpMs: number | null;
+  cls: number | null;
+  domNodes: number;
+  jsPayloadKb: number;
+  totalTransferKb: number;
+  uncompressedAssetsCount: number;
+}
+
+export interface LinkAuditSummary {
+  checkedCount: number;
+  brokenCount: number;
+  hasRobotsTxt: boolean | null;
+  hasSitemapXml: boolean | null;
+  brokenLinks: Array<{
+    url: string;
+    status: number | null;
+    sourcePage: string;
+    internal: boolean;
+  }>;
+}
+
+export interface A11yAuditSummary {
+  missingAltCount: number;
+  unlabeledControlsCount: number;
+  missingFormLabelsCount: number;
+  missingMainLandmark: boolean;
+  headingSkipsCount: number;
+}
+
 export interface ScanSummary {
   verdict?: ShipVerdict;
   blockerCount?: number;
@@ -111,6 +181,12 @@ export interface ScanSummary {
     unassessedCategories: IssueCategory[];
   };
   screenshots?: ScreenshotEvidence[];
+  webVitals?: WebVitalsSummary;
+  mediaSummary?: MediaAuditSummary;
+  linkSummary?: LinkAuditSummary;
+  a11ySummary?: A11yAuditSummary;
+  authHeaderNamesUsed?: string[];
+  auditReport?: AuditReport;
 }
 
 export interface ScanIssueInput {

@@ -25,5 +25,5 @@
     "resolveJsonModule": true,
     "noEmit": true
   },
-  "exclude": ["dist", "playwright-report", "test-results"]
+  "exclude": ["dist", "bin", "playwright-report", "test-results"]
 }

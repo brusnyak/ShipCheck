@@ -16,6 +16,8 @@ export async function runDualModeAudit(
   options: {
     allowLocalScans?: boolean;
     maxPages?: number;
+    authHeaders?: Record<string, string>;
+    probeMedia?: boolean;
     onStep?: (step: string, label: string, progressPct: number, scanMode?: ScanMode, pagesScanned?: number) => void;
   } = {}
 ): Promise<FullAuditOutput> {
@@ -35,29 +37,51 @@ export async function runDualModeAudit(
     options.onStep?.(step, label, progressPct, scanMode, pagesScanned);
   };
 
-  try {
-    auditResult = await runPlaywrightAudit(validated.normalizedUrl, {
+  if (process.env.FORCE_HTTP_FALLBACK === 'true') {
+    scanMode = ScanMode.HTTP_CHEERIO;
+    options.onStep?.(
+      'fallback',
+      'Fast HTTP Audit mode active — inspecting HTML, media, links & headers...',
+      25,
+      ScanMode.HTTP_CHEERIO,
+      0
+    );
+    auditResult = await runHttpCheerioAudit(validated.normalizedUrl, {
       allowLocalScans: options.allowLocalScans,
       maxPages: options.maxPages,
+      authHeaders: options.authHeaders,
+      probeMedia: options.probeMedia,
       onProgress,
     });
-  } catch (err) {
-    if (err instanceof PlaywrightLaunchError || process.env.FORCE_HTTP_FALLBACK === 'true') {
-      scanMode = ScanMode.HTTP_CHEERIO;
-      options.onStep?.(
-        'fallback',
-        'Browser sandbox unavailable — switching to Fast HTTP Audit...',
-        25,
-        ScanMode.HTTP_CHEERIO,
-        0
-      );
-      auditResult = await runHttpCheerioAudit(validated.normalizedUrl, {
+  } else {
+    try {
+      auditResult = await runPlaywrightAudit(validated.normalizedUrl, {
         allowLocalScans: options.allowLocalScans,
         maxPages: options.maxPages,
+        authHeaders: options.authHeaders,
+        probeMedia: options.probeMedia,
         onProgress,
       });
-    } else {
-      throw err;
+    } catch (err) {
+      if (err instanceof PlaywrightLaunchError) {
+        scanMode = ScanMode.HTTP_CHEERIO;
+        options.onStep?.(
+          'fallback',
+          'Browser sandbox unavailable — switching to Fast HTTP Audit...',
+          25,
+          ScanMode.HTTP_CHEERIO,
+          0
+        );
+        auditResult = await runHttpCheerioAudit(validated.normalizedUrl, {
+          allowLocalScans: options.allowLocalScans,
+          maxPages: options.maxPages,
+          authHeaders: options.authHeaders,
+          probeMedia: options.probeMedia,
+          onProgress,
+        });
+      } else {
+        throw err;
+      }
     }
   }
 
@@ -69,6 +93,11 @@ export async function runDualModeAudit(
     {
       detectedStack: auditResult.detectedStack,
       unassessedCategories: auditResult.unassessedCategories,
+      webVitals: auditResult.webVitals,
+      mediaSummary: auditResult.mediaSummary,
+      linkSummary: auditResult.linkSummary,
+      a11ySummary: auditResult.a11ySummary,
+      authHeaderNamesUsed: auditResult.authHeaderNamesUsed,
     }
   );
   const durationMs = Math.max(1, Date.now() - startTime);

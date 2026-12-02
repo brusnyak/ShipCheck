@@ -655,6 +655,42 @@ export class PrismaStore implements ShipCheckStore {
     return rows.map((r) => this.mapScanRun(r));
   }
 
+  async findPreviousCompletedScan(current: ScanRunRecord): Promise<ScanRunRecord | null> {
+    await this.ensureReady();
+    const createdBefore = new Date(current.createdAt);
+    let row = current.projectId
+      ? await this.prisma.scanRun.findFirst({
+          where: {
+            projectId: current.projectId,
+            id: { not: current.id },
+            status: ScanStatus.COMPLETED,
+            createdAt: { lt: createdBefore },
+          },
+          orderBy: { createdAt: 'desc' },
+          include: { issues: { orderBy: { createdAt: 'asc' } } },
+        })
+      : null;
+
+    if (!row) {
+      row = await this.prisma.scanRun.findFirst({
+        where: {
+          targetUrl: current.targetUrl,
+          id: { not: current.id },
+          status: ScanStatus.COMPLETED,
+          createdAt: { lt: createdBefore },
+          OR: [
+            { isPublic: true },
+            ...(current.ownerId ? [{ ownerId: current.ownerId }] : []),
+          ],
+        },
+        orderBy: { createdAt: 'desc' },
+        include: { issues: { orderBy: { createdAt: 'asc' } } },
+      });
+    }
+
+    return row ? this.mapScanRun(row) : null;
+  }
+
   async clearForTesting(): Promise<void> {
     await this.ensureReady();
     await this.prisma.$transaction([

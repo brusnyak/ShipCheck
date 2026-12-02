@@ -1,29 +1,31 @@
-# ShipCheck — Pre-Launch & Deploy QA Scanner
+# ShipCheck — Multi-Domain Pre-Launch & Verification Gate
 
-ShipCheck audits web applications before launch or after every CI/CD deployment—catching uncaught console crashes, failing `4xx`/`5xx` API requests, broken images, `390×844` mobile horizontal overflow, missing SEO/OpenGraph metadata, and missing security headers.
+ShipCheck is an evidence-first pre-launch verification engine spanning five audit packs: **Development** (local static + native checks & SARIF), **Website & UX** (Playwright Chromium + HTTP fallback), **Business** (unit economics + live offer/competitor inspection), **Automation** (agent guardrails + live failure drills), and **Complete Launch** (non-compensatory cross-domain gate).
+
+> **Inspecting or critiquing the implementation?** Read [`ARCHITECTURE_AND_CRITIQUE.md`](./ARCHITECTURE_AND_CRITIQUE.md) for an unvarnished breakdown of weird bridges, naive regex heuristics, `npx .` caveats, and open improvement targets.
 
 ---
 
 ## Architecture
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│                         React + Vite Client SPA                         │
-│   / (Scanner + Feed)   /reports/:slug (SSE + Scorecard)   /projects     │
-└────────────┬───────────────────────────┬──────────────────────┬─────────┘
-             │ REST                      │ SSE (/stream)        │ Auth Bearer
-             ▼                           ▼                      ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│                      Express API & Security Layer                       │
-│   Helmet · CORS · Rate Limiter · Zod Validation · Firebase Token Guard  │
-│                                                                         │
-│   [SSRF Guard] ──▶ [Sequential Queue (MAX=1)] ──▶ [Dual-Mode Engine]    │
-│     (DNS + CIDR)      (Playwright Chromium primary + Cheerio fallback)  │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│             PostgreSQL (Prisma) / Cloud Firestore Persistence           │
-└─────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────┐
+│                     React + Vite SPA & Local CLI                         │
+│  Web: / (5-Pack Workspace)  /reports/:slug (Verification Ledger + SSE)   │
+│  CLI: scripts/shipcheck-code.ts (tsx) -> bin/shipcheck.mjs (esbuild)     │
+└──────────────┬─────────────────────────────────────────┬─────────────────┘
+               │ REST + SSE (/api/audits, /api/scans)    │ Local Filesystem
+               ▼                                         ▼
+┌──────────────────────────────────────────┐  ┌────────────────────────────┐
+│        Express API & SSRF Guard          │  │ .shipcheck/ & Local Engines│
+│  Helmet · Rate Limit · Auth · Benchmarks │  │ Static Repo · SARIF · Eval │
+│  Playwright Primary + Cheerio Fallback   │  └────────────────────────────┘
+│  Business / Automation / Launch Engines  │
+└──────────────────┬───────────────────────┘
+                   ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│          SQLite (default local) / PostgreSQL (Prisma) / Firestore        │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -32,49 +34,63 @@ ShipCheck audits web applications before launch or after every CI/CD deployment�
 
 - **Frontend:** React 19, TypeScript, Vite, Tailwind CSS v4, Lucide Icons
 - **Backend:** Node.js, Express, TypeScript (`tsx`), Zod, Helmet, CORS, `express-rate-limit`
-- **Scanner Engines:** Playwright (headless Chromium, media/font abort) + automatic `fetch` / Cheerio HTTP fallback
-- **Persistence & Auth:** PostgreSQL via Prisma (`backend/prisma/schema.prisma`), Firebase Auth (Google Sign-In) & Firestore
-- **Testing & CI:** Vitest, Supertest, Playwright E2E, GitHub Actions, Docker
+- **Audit Engines:** Playwright Chromium + `cheerio` HTTP fallback, static TypeScript/JS scanner, Bessemer/Baymard commercial evaluator, HTTP failure-drill runner
+- **Persistence & Auth:** Node SQLite (`backend/src/db/store.ts`) by default, PostgreSQL via Prisma (`backend/prisma/schema.prisma`), Firebase Auth & Firestore
+- **Testing & Evals:** Vitest (unit + eval + Supertest API integration), `eval/evalRunner.ts` (16-case benchmark suite), Playwright E2E
 
 ---
 
-## Local Setup
+## Local Setup & CLI Caveat
 
-1. **Install dependencies:**
+1. **Install & configure:**
    ```bash
    npm install
-   ```
-
-2. **Configure environment variables:**
-   ```bash
    cp .env.example .env
+   npm run build:cli   # Required before running bin/shipcheck.mjs or `npx .`
    ```
 
-3. **(Optional) Start local PostgreSQL via Docker & push Prisma schema:**
-   ```bash
-   docker compose up -d postgres
-   npm run prisma:generate
-   npm run prisma:push
-   ```
-
-4. **Start the full-stack development server (port 3000):**
+2. **Start full-stack dev server (port 3000):**
    ```bash
    npm run dev
    ```
 
+3. **Running the CLI reliably (Important Caveat on `npx .`):**
+   - `npx .` executes the **pre-compiled** `bin/shipcheck.mjs` defined in the root `package.json`, and **only works when your CWD is this repo**. If you edit `.ts` source files without running `npm run build:cli`, `npx .` silently runs stale code.
+   - **Recommended while developing locally:** run the TypeScript entrypoint directly with `tsx`:
+     ```bash
+     npx tsx scripts/shipcheck-code.ts --with-native --no-save
+     npx tsx scripts/shipcheck-code.ts eval
+     ```
+   - **Using the built binary (`bin/shipcheck.mjs`):**
+     ```bash
+     npm run build:cli
+     npx . --with-native
+     npx . https://your-app.com
+     npx . eval
+     ```
+   - See [`LOCAL_HANDOFF.md`](./LOCAL_HANDOFF.md) for `npm link`, Business/Automation/Launch flags, and benchmark tuning.
+
 ---
 
-## Testing Commands
+## Verification & Eval Commands
 
 - **TypeScript check:**
   ```bash
   npm run lint
   ```
-- **Vitest unit & Supertest integration tests (SSRF guard, scoring math, API & webhooks):**
+- **Build CLI bundle + Vite frontend:**
+  ```bash
+  npm run build
+  ```
+- **Unit, 16-case ground-truth eval, and API integration tests (35 tests):**
   ```bash
   npm test
   ```
-- **Playwright E2E tests (audits the built-in `/api/demo/broken-target` fixture):**
+- **Standalone eval report (`shared/policyBenchmarks.ts`):**
+  ```bash
+  npx tsx scripts/shipcheck-code.ts eval
+  ```
+- **Playwright E2E tests (broken Website fixture + Business Audit UI):**
   ```bash
   npx playwright install chromium
   npm run test:e2e
@@ -82,29 +98,22 @@ ShipCheck audits web applications before launch or after every CI/CD deployment�
 
 ---
 
-## Live Demo
-
-`https://shipcheck-lac.vercel.app` (Vercel production, project `brusnyaks-projects/shipcheck`)
-
-Deployed from `main` via `vercel deploy --prod`. Build works on first push; a `.npmrc` with `legacy-peer-deps=true` was added to resolve an `esbuild`/`vite` peer-dependency conflict on Vercel's fresh `npm install`.
-
 ## Hosting (Vercel + Neon Postgres)
 
 Repository: `https://github.com/brusnyak/shipcheck.git`
 
-ShipCheck includes `api/index.ts` and `vercel.json` so **both the React frontend and Express API deploy on Vercel**:
+ShipCheck includes `api/index.ts` and `vercel.json` for Vercel deployment:
 
-1. Import `brusnyak/shipcheck` into [vercel.com](https://vercel.com) (Framework Preset: **Vite**).
-2. Under **Storage → Marketplace → Neon**, attach a free **Neon Postgres** database (`DATABASE_URL` is injected automatically).
-3. Deploy! Vercel runs `prisma generate`, pushes the Prisma schema automatically when `DATABASE_URL` is present, and builds the bundle.
-4. *(Pending)* Add the Vercel deployment domain to **Firebase Authentication → Authorized domains** for Google Sign-In.
-5. *(Optional for live viewport screenshots on serverless)* Add `BROWSER_WS_ENDPOINT` (e.g., Browserless) in Vercel Environment Variables, or run `Dockerfile.backend` on Koyeb / Render for built-in Chromium.
+1. Import `brusnyak/shipcheck` into Vercel (Framework Preset: **Vite**).
+2. Attach a **Neon Postgres** database (`DATABASE_URL`).
+3. Add deployment domain to **Firebase Authentication → Authorized domains** if using Google Sign-In.
+4. *(Optional for Playwright browser checks on serverless)* Set `BROWSER_WS_ENDPOINT` or deploy `Dockerfile.backend` with built-in Chromium.
 
 ---
 
-## AI Coding Agent Integration (1-Command Setup)
+## AI Coding Agent Integration (`/api/mcp` & `/api/setup`)
 
-Configure **Claude Code, OMP, Pi, Cursor, Windsurf, and Codex** with one command—no manual JSON editing required:
+Configure **Claude Code, OMP, Pi, Cursor, Windsurf, and Codex** for Website URL audits:
 
 ```bash
 curl -fsSL https://<your-shipcheck-domain>/api/setup | sh
@@ -114,25 +123,9 @@ curl -fsSL https://<your-shipcheck-domain>/api/setup | sh
 - **Drop-in Agent Skill:** `https://<your-shipcheck-domain>/SKILL.md`
 - **Local Stdio Bridge:** `npm run mcp` (`mcp/shipcheck-mcp.ts`)
 
-Tools exposed:
+Currently exposed MCP tools (Website pack only):
 - `shipcheck_audit_url`
 - `shipcheck_get_report`
 - `shipcheck_trigger_deploy_check`
 
----
-
-## GitHub PR Gate Action
-
-Gate pull requests automatically and post a scorecard comment directly on PRs:
-
-```yaml
-- name: ShipCheck Pre-Launch PR Gate
-  uses: brusnyak/shipcheck/.github/actions/shipcheck@main
-  with:
-    target_url: ${{ env.DEPLOY_URL }}
-    shipcheck_url: https://<your-shipcheck-domain>
-    webhook_token: ${{ secrets.SHIPCHECK_WEBHOOK_TOKEN }}
-    min_score: 80
-```
-
-
+*(Note: Development, Business, Automation, and Complete Launch packs are currently executed via the CLI or `/api/audits`, not yet via MCP tools.)*

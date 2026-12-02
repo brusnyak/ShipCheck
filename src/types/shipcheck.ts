@@ -1,3 +1,5 @@
+import type { AuditReport } from '../../shared/auditCore';
+
 export type ScanStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
 export type TriggerType = 'MANUAL' | 'WEBHOOK';
 export type ScanMode = 'PLAYWRIGHT' | 'HTTP_CHEERIO';
@@ -10,7 +12,7 @@ export type IssueCategory =
   | 'SECURITY';
 export type IssueSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
 export type LaunchGrade = 'A' | 'B' | 'C' | 'D' | 'F';
-export type ShipVerdict = 'READY' | 'NEEDS_WORK' | 'NOT_READY';
+export type ShipVerdict = 'READY' | 'NEEDS_WORK' | 'NOT_READY' | 'UNVERIFIED';
 export type CategoryStatus = 'assessed' | 'unassessed';
 export type PlanTier = 'AUDIT' | 'BASE' | 'PRO';
 export type SubscriptionStatus = 'NONE' | 'ACTIVE' | 'TRIALING' | 'PAST_DUE' | 'CANCELED';
@@ -77,6 +79,106 @@ export interface ScreenshotEvidence {
   caption?: string;
 }
 
+export interface MediaProbeItem {
+  kind: 'video' | 'audio' | 'stream';
+  src: string;
+  pageUrl: string;
+  status: number | null;
+  contentType: string | null;
+  acceptRanges: boolean;
+  corsAllowed: boolean | null;
+  hasControls?: boolean;
+  autoplay?: boolean;
+  muted?: boolean;
+  hasCaptions?: boolean;
+  posterUrl?: string | null;
+  posterOk?: boolean | null;
+  readyState?: number | null;
+  networkState?: number | null;
+  mediaError?: string | null;
+  videoWidth?: number | null;
+  videoHeight?: number | null;
+  durationSec?: number | null;
+  playable: boolean;
+  warnings: string[];
+}
+
+export interface MediaAuditSummary {
+  videoCount: number;
+  audioCount: number;
+  streamCount: number;
+  brokenCount: number;
+  autoplayBlockedRiskCount: number;
+  missingCaptionsCount: number;
+  corsRestrictedCount: number;
+  insecureMediaDevicesContext: boolean;
+  items: MediaProbeItem[];
+}
+
+export interface WebVitalsSummary {
+  ttfbMs: number | null;
+  fcpMs: number | null;
+  lcpMs: number | null;
+  cls: number | null;
+  domNodes: number;
+  jsPayloadKb: number;
+  totalTransferKb: number;
+  uncompressedAssetsCount: number;
+}
+
+export interface LinkAuditSummary {
+  checkedCount: number;
+  brokenCount: number;
+  hasRobotsTxt: boolean | null;
+  hasSitemapXml: boolean | null;
+  brokenLinks: Array<{
+    url: string;
+    status: number | null;
+    sourcePage: string;
+    internal: boolean;
+  }>;
+}
+
+export interface A11yAuditSummary {
+  missingAltCount: number;
+  unlabeledControlsCount: number;
+  missingFormLabelsCount: number;
+  missingMainLandmark: boolean;
+  headingSkipsCount: number;
+}
+
+export interface ScanDiffResult {
+  currentSlug: string;
+  baselineSlug: string;
+  baselineCreatedAt: string;
+  scoreDelta: number | null;
+  criticalDelta: number;
+  warningDelta: number;
+  previousVerdict: ShipVerdict | null;
+  currentVerdict: ShipVerdict | null;
+  verdictChanged: boolean;
+  newFindings: Array<{
+    category: string;
+    severity: string;
+    title: string;
+    pageUrl: string;
+    ruleId?: string;
+  }>;
+  resolvedFindings: Array<{
+    category: string;
+    severity: string;
+    title: string;
+    pageUrl: string;
+    ruleId?: string;
+  }>;
+  unchangedCount: number;
+  vitalsDelta?: {
+    lcpDeltaMs?: number | null;
+    ttfbDeltaMs?: number | null;
+    clsDelta?: number | null;
+  };
+}
+
 export interface ScanSummary {
   verdict?: ShipVerdict;
   blockerCount?: number;
@@ -92,6 +194,12 @@ export interface ScanSummary {
     unassessedCategories: IssueCategory[];
   };
   screenshots?: ScreenshotEvidence[];
+  webVitals?: WebVitalsSummary;
+  mediaSummary?: MediaAuditSummary;
+  linkSummary?: LinkAuditSummary;
+  a11ySummary?: A11yAuditSummary;
+  authHeaderNamesUsed?: string[];
+  auditReport?: AuditReport;
 }
 
 export interface ScanIssue {

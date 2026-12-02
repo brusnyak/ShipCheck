@@ -24,6 +24,18 @@ inputs:
     description: 'Fail the action if any CRITICAL issue is detected (true/false)'
     required: false
     default: 'true'
+  protection_bypass_secret:
+    description: 'Optional Vercel deployment protection bypass secret (sent ephemerally as x-vercel-protection-bypass)'
+    required: false
+    default: ''
+  custom_auth_header:
+    description: 'Optional staging auth header in "Header-Name: value" format (sent ephemerally, never stored)'
+    required: false
+    default: ''
+  probe_media:
+    description: 'Probe video, audio, and HLS/DASH streams cleanly (true/false)'
+    required: false
+    default: 'true'
   github_token:
     description: 'GitHub token for posting or updating PR scorecard comments'
     required: false
@@ -58,6 +70,9 @@ runs:
         WEBHOOK_TOKEN: ${{ inputs.webhook_token }}
         MIN_SCORE: ${{ inputs.min_score }}
         FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical }}
+        PROTECTION_BYPASS_SECRET: ${{ inputs.protection_bypass_secret }}
+        CUSTOM_AUTH_HEADER: ${{ inputs.custom_auth_header }}
+        PROBE_MEDIA: ${{ inputs.probe_media }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
       run: |
         node <<'EOF'
@@ -69,14 +84,28 @@ runs:
           const webhookToken = (process.env.WEBHOOK_TOKEN || '').trim();
           const minScore = Number(process.env.MIN_SCORE || '80');
           const failOnCritical = process.env.FAIL_ON_CRITICAL !== 'false';
+          const probeMedia = process.env.PROBE_MEDIA !== 'false';
+
+          const authHeaders = {};
+          const bypassSecret = (process.env.PROTECTION_BYPASS_SECRET || '').trim();
+          if (bypassSecret) {
+            authHeaders['x-vercel-protection-bypass'] = bypassSecret;
+          }
+          const customHeader = (process.env.CUSTOM_AUTH_HEADER || '').trim();
+          if (customHeader && customHeader.includes(':')) {
+            const sep = customHeader.indexOf(':');
+            const k = customHeader.slice(0, sep).trim();
+            const v = customHeader.slice(sep + 1).trim();
+            if (k && v) authHeaders[k] = v;
+          }
 
           const startEndpoint = webhookToken
             ? `${base}/api/webhooks/deploy/${encodeURIComponent(webhookToken)}`
             : `${base}/api/scans`;
 
           const startPayload = webhookToken
-            ? { deployUrl: targetUrl }
-            : { url: targetUrl };
+            ? { deployUrl: targetUrl, probeMedia, ...(Object.keys(authHeaders).length ? { authHeaders } : {}) }
+            : { url: targetUrl, probeMedia, ...(Object.keys(authHeaders).length ? { authHeaders } : {}) };
 
           const startRes = await fetch(startEndpoint, {
             method: 'POST',
@@ -105,6 +134,21 @@ runs:
 
           if (!scan || scan.status !== 'COMPLETED') {
             throw new Error(scan?.errorMessage || 'ShipCheck audit did not complete in time.');
+          }
+
+          let diffSummary = '';
+          try {
+            const diffRes = await fetch(`${base}/api/scans/${encodeURIComponent(slug)}/diff`);
+            if (diffRes.ok) {
+              const diffBody = await diffRes.json();
+              if (diffBody && diffBody.diff) {
+                const d = diffBody.diff;
+                const scoreSign = d.scoreDelta > 0 ? `+${d.scoreDelta}` : `${d.scoreDelta}`;
+                diffSummary = `- **Regression Delta (vs \`${d.baselineSlug}\`):** Score ${scoreSign} · +${d.newFindings.length} new · -${d.resolvedFindings.length} resolved`;
+              }
+            }
+          } catch {
+            // Non-fatal if diff endpoint unavailable
           }
 
           const score = Number(scan.score ?? 0);
@@ -137,6 +181,7 @@ runs:
             `- **Target:** \`${scan.targetUrl}\``,
             `- **Engine:** ${scan.scanMode === 'PLAYWRIGHT' ? 'Full Browser Audit' : 'Fast HTTP Audit'} (${scan.pagesScanned} pages, ${scan.durationMs ?? 0}ms)`,
             `- **Summary:** ${criticalCount} Critical · ${warningCount} Warning · ${infoCount} Info`,
+            ...(diffSummary ? [diffSummary] : []),
             `- **Full Scorecard:** ${reportUrl}`,
             '',
             '### Top Findings',

@@ -4,7 +4,7 @@ test('scans built-in broken target fixture and renders Critical issues on scorec
   await page.goto('/');
 
   await expect(
-    page.getByRole('heading', { name: /Catch broken APIs, console crashes/i })
+    page.getByRole('heading', { name: /Know what is ready/i })
   ).toBeVisible();
 
   await page.getByRole('button', { name: /Try Sample Broken Site/i }).click();
@@ -16,6 +16,9 @@ test('scans built-in broken target fixture and renders Critical issues on scorec
   ).toBeVisible({ timeout: 30000 });
 
   await expect(page.getByText(/Grade [A-F]/)).toBeVisible();
+  await expect(page.getByText(/BLOCKED/i).first()).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Verification Ledger/i })).toBeVisible();
+  await expect(page.getByText(/schema v1\.0\.0/i)).toBeVisible();
   await expect(page.getByText(/Critical/i).first()).toBeVisible();
 
   // Filter to Critical issues and expand the first finding
@@ -25,3 +28,18 @@ test('scans built-in broken target fixture and renders Critical issues on scorec
   await firstIssue.click();
   await expect(page.getByText('How to Fix').first()).toBeVisible();
 });
+
+test('runs Business Audit from web UI and refuses READY on unvalidated pitch', async ({ page }) => {
+  await page.goto('/');
+
+  await page.getByRole('button', { name: 'Business', exact: true }).click();
+  await page.getByRole('button', { name: /Load Unvalidated Pitch/i }).click();
+  await page.getByRole('button', { name: /Run Business Audit/i }).click();
+
+  await expect(page).toHaveURL(/\/reports\/[a-zA-Z0-9_-]+/);
+  await expect(page.getByRole('heading', { name: /Verification Ledger/i })).toBeVisible({ timeout: 15000 });
+  await expect(page.getByText('Business Audit')).toBeVisible();
+  await expect(page.getByText(/UNVERIFIED/i).first()).toBeVisible();
+  await expect(page.getByText('biz/unit-economics')).toBeVisible();
+});
+

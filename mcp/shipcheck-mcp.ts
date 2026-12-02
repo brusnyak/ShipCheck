@@ -16,9 +16,15 @@ rl.on('line', async (line) => {
     const parsed = JSON.parse(trimmed);
     reqId = parsed.id ?? null;
 
+    const mcpToken = process.env.SHIPCHECK_MCP_TOKEN?.trim();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (mcpToken) {
+      headers.Authorization = `Bearer ${mcpToken}`;
+    }
+
     const response = await fetch(`${BASE_URL}/api/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: trimmed,
     });
 

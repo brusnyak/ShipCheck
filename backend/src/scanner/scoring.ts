@@ -1,12 +1,16 @@
 import {
+  A11yAuditSummary,
   CategoryScoreEntry,
   ConfidenceLevel,
   IssueCategory,
   IssueSeverity,
   LaunchGrade,
+  LinkAuditSummary,
+  MediaAuditSummary,
   ScanSummary,
   ScreenshotEvidence,
   ShipVerdict,
+  WebVitalsSummary,
 } from '../types.ts';
 
 export interface ScoreableIssue {
@@ -84,6 +88,13 @@ function isIssueBlocker(issue: ScoreableIssue): boolean {
 export interface CalculateScoreOptions {
   unassessedCategories?: IssueCategory[];
   detectedStack?: string[];
+  truncated?: boolean;
+  executionError?: boolean;
+  webVitals?: WebVitalsSummary;
+  mediaSummary?: MediaAuditSummary;
+  linkSummary?: LinkAuditSummary;
+  a11ySummary?: A11yAuditSummary;
+  authHeaderNamesUsed?: string[];
 }
 
 export function calculateScore(
@@ -185,15 +196,21 @@ export function calculateScore(
   const score =
     totalWeight > 0 ? Math.max(0, Math.min(100, Math.round(weightedSum / totalWeight))) : 0;
   const grade = gradeFromScore(score);
+  const unassessedCategories = Array.from(unassessedSet);
 
   let verdict: ShipVerdict = 'READY';
   if (blockerCount > 0 || score < 60) {
     verdict = 'NOT_READY';
+  } else if (
+    unassessedCategories.length > 0 ||
+    options.truncated ||
+    options.executionError ||
+    totalWeight === 0
+  ) {
+    verdict = 'UNVERIFIED';
   } else if (score < 85 || warningCount > 0) {
     verdict = 'NEEDS_WORK';
   }
-
-  const unassessedCategories = Array.from(unassessedSet);
 
   return {
     score,
@@ -215,6 +232,13 @@ export function calculateScore(
         unassessedCategories,
       },
       ...(screenshots.length > 0 ? { screenshots } : {}),
+      ...(options.webVitals ? { webVitals: options.webVitals } : {}),
+      ...(options.mediaSummary ? { mediaSummary: options.mediaSummary } : {}),
+      ...(options.linkSummary ? { linkSummary: options.linkSummary } : {}),
+      ...(options.a11ySummary ? { a11ySummary: options.a11ySummary } : {}),
+      ...(options.authHeaderNamesUsed && options.authHeaderNamesUsed.length > 0
+        ? { authHeaderNamesUsed: options.authHeaderNamesUsed }
+        : {}),
     },
   };
 }

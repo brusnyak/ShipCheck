@@ -15,6 +15,13 @@ import {
   type ScanRunRecord,
 } from '../../backend/src/types.ts';
 
+import {
+  consolidateFindings,
+  evaluateAuditVerdict,
+  exitCodeForVerdict,
+  parseSarifToAuditData,
+} from '../../shared/auditCore.ts';
+
 describe('calculateScore()', () => {
   it('returns 100, Grade A, and READY verdict when zero issues exist', () => {
     const result = calculateScore([], ['HTTPS verified', 'Zero console errors', 'HTTPS verified']);
@@ -28,6 +35,20 @@ describe('calculateScore()', () => {
       totalCategories: 6,
       unassessedCategories: [],
     });
+  });
+
+  it('never returns READY when categories are unassessed, truncated, or execution errored', () => {
+    const partial = calculateScore([], ['HTTPS verified'], [], {
+      unassessedCategories: [IssueCategory.CONSOLE],
+    });
+    expect(partial.score).toBe(100);
+    expect(partial.summary.verdict).toBe('UNVERIFIED');
+
+    const truncated = calculateScore([], ['HTTPS verified'], [], { truncated: true });
+    expect(truncated.summary.verdict).toBe('UNVERIFIED');
+
+    const errored = calculateScore([], [], [], { executionError: true });
+    expect(errored.summary.verdict).toBe('UNVERIFIED');
   });
 
   it('forces NOT_READY verdict when a blocking critical finding exists and ignores INFO penalties', () => {
@@ -193,4 +214,153 @@ describe('scanner checks & SARIF export', () => {
     expect(sarif.runs[0].results[1].level).toBe('warning');
   });
 });
+
+describe('shared auditCore policy engine & SARIF ingestion', () => {
+  it('enforces unverified when required checks lack evidence or are unassessed/stale', () => {
+    expect(
+      evaluateAuditVerdict(
+        [{ id: 'dev/typecheck', required: true, status: 'passed', evidenceIds: [] }],
+        []
+      )
+    ).toBe('unverified');
+
+    expect(
+      evaluateAuditVerdict(
+        [{ id: 'dev/typecheck', required: true, status: 'unassessed', evidenceIds: [] }],
+        []
+      )
+    ).toBe('unverified');
+
+    expect(
+      evaluateAuditVerdict(
+        [{ id: 'dev/typecheck', required: true, status: 'passed', evidenceIds: ['ev1'] }],
+        [],
+        { stale: true }
+      )
+    ).toBe('unverified');
+
+    expect(
+      evaluateAuditVerdict(
+        [{ id: 'dev/typecheck', required: true, status: 'passed', evidenceIds: ['ev1'] }],
+        []
+      )
+    ).toBe('ready');
+  });
+
+  it('consolidates duplicate findings while preserving evidence provenance', () => {
+    const evMap = new Map([
+      ['ev1', { id: 'ev1', kind: 'tool' as const, source: 'gitleaks', capturedAt: '2026-01-01', locator: 'src/a.ts:10', confidence: 'high' as const }],
+      ['ev2', { id: 'ev2', kind: 'tool' as const, source: 'semgrep', capturedAt: '2026-01-01', locator: 'src/a.ts:10', confidence: 'medium' as const }],
+    ]);
+
+    const consolidated = consolidateFindings(
+      [
+        {
+          id: 'f1',
+          ruleId: 'sec/hardcoded-token',
+          domain: 'development',
+          title: 'Hardcoded token',
+          description: 'Found token',
+          severity: 'high',
+          confidence: 'medium',
+          blocker: false,
+          evidenceIds: ['ev2'],
+          remediation: 'Move to env',
+          verificationCriteria: ['Remove token'],
+        },
+        {
+          id: 'f2',
+          ruleId: 'sec/hardcoded-token',
+          domain: 'development',
+          title: 'Hardcoded token',
+          description: 'Found token',
+          severity: 'critical',
+          confidence: 'high',
+          blocker: true,
+          evidenceIds: ['ev1'],
+          remediation: 'Move to env',
+          verificationCriteria: ['Rotate key'],
+        },
+      ],
+      evMap
+    );
+
+    expect(consolidated).toHaveLength(1);
+    expect(consolidated[0].severity).toBe('critical');
+    expect(consolidated[0].blocker).toBe(true);
+    expect(consolidated[0].evidenceIds).toEqual(['ev2', 'ev1']);
+    expect(consolidated[0].verificationCriteria).toHaveLength(2);
+  });
+
+  it('parses external SARIF 2.1.0 and maps exit codes accurately', () => {
+    const externalSarif = {
+      version: '2.1.0',
+      runs: [
+        {
+          tool: {
+            driver: {
+              name: 'gitleaks',
+              version: '8.18.0',
+              rules: [
+                {
+                  id: 'generic-api-key',
+                  shortDescription: { text: 'Generic API Key' },
+                  help: { text: 'Revoke credential and use secret manager.' },
+                },
+              ],
+            },
+          },
+          invocations: [{ executionSuccessful: true }],
+          results: [
+            {
+              ruleId: 'generic-api-key',
+              level: 'error',
+              message: { text: 'Detected API key literal' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/config.ts' },
+                    region: { startLine: 14 },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const parsed = parseSarifToAuditData(externalSarif);
+    expect(parsed.toolName).toBe('gitleaks');
+    expect(parsed.executionSuccessful).toBe(true);
+    expect(parsed.findings).toHaveLength(1);
+    expect(parsed.findings[0].blocker).toBe(true);
+    expect(parsed.evidence[0].locator).toBe('src/config.ts:14');
+
+    expect(exitCodeForVerdict('ready')).toBe(0);
+    expect(exitCodeForVerdict('blocked')).toBe(1);
+    expect(exitCodeForVerdict('unverified')).toBe(4);
+    expect(
+      exitCodeForVerdict('needs_work', {
+        policy: 'strict',
+        findings: [
+          {
+            id: 'f1',
+            ruleId: 'r1',
+            domain: 'development',
+            title: 'Medium issue',
+            description: 'desc',
+            severity: 'medium',
+            confidence: 'high',
+            blocker: false,
+            evidenceIds: ['e1'],
+            remediation: 'fix',
+            verificationCriteria: [],
+          },
+        ],
+      })
+    ).toBe(1);
+  });
+});
+
 
