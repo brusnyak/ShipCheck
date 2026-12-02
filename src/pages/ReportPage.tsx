@@ -21,6 +21,7 @@ import {
   Lock,
   RefreshCw,
   ShieldCheck,
+  Terminal,
   X,
 } from 'lucide-react';
 import type { AuditDomain, AuditReport, Finding } from '../../shared/auditCore';
@@ -182,6 +183,58 @@ function buildMarkdownReport(scan: ScanRun, diff?: ScanDiffResult | null): strin
   return lines.join('\n');
 }
 
+function buildAgentFixPrompt(scan: ScanRun, auditReport?: AuditReport | null): string {
+  const verdict = scan.summary?.verdict ?? (auditReport?.verdict ? auditReport.verdict.toUpperCase() : 'UNKNOWN');
+  if (auditReport && auditReport.findings.length > 0) {
+    const evMap = new Map(auditReport.evidence.map((e) => [e.id, e]));
+    const lines = [
+      `Fix the following ${auditReport.findings.length} ShipCheck finding(s) for "${scan.targetUrl}" (Verdict: ${verdict}):`,
+      '',
+    ];
+    auditReport.findings.forEach((f, idx) => {
+      const ev = f.evidenceIds.map((id) => evMap.get(id)).find(Boolean);
+      const loc = ev?.locator ? ` | Location: ${ev.locator}` : '';
+      lines.push(
+        `${idx + 1}. [${f.severity.toUpperCase()}${f.blocker ? ' · BLOCKER' : ''}] ${f.ruleId}${loc}`,
+        `   Issue: ${f.title}`,
+        `   Fix: ${f.remediation}`
+      );
+      if (f.verificationCriteria.length > 0) {
+        lines.push(`   Verify: ${f.verificationCriteria[0]}`);
+      }
+      lines.push('');
+    });
+    return lines.join('\n').trimEnd();
+  }
+
+  const issues = scan.issues ?? [];
+  if (issues.length === 0) {
+    const unassessed = auditReport?.checks.filter((c) => c.status === 'unassessed' || c.status === 'error') ?? [];
+    if (unassessed.length > 0) {
+      return [
+        `Verify the following unassessed ShipCheck checks for "${scan.targetUrl}" (Verdict: ${verdict}):`,
+        ...unassessed.map((c, idx) => `${idx + 1}. ${c.id}: ${c.reason || c.title || 'Missing required evidence'}`),
+      ].join('\n');
+    }
+    return `All ShipCheck checks passed for "${scan.targetUrl}" (Verdict: ${verdict}). No fixes required.`;
+  }
+
+  const lines = [
+    `Fix the following ${issues.length} ShipCheck issue(s) for "${scan.targetUrl}" (Verdict: ${verdict}):`,
+    '',
+  ];
+  issues.forEach((issue, idx) => {
+    const ruleId = typeof issue.evidence?.ruleId === 'string' ? issue.evidence.ruleId : issue.category;
+    lines.push(
+      `${idx + 1}. [${issue.severity}] ${ruleId} | Location: ${issue.pageUrl}`,
+      `   Issue: ${issue.title}`,
+      `   Fix: ${issue.remediation}`,
+      ''
+    );
+  });
+  return lines.join('\n').trimEnd();
+}
+
 export function ReportPage({ slug, onNavigate }: ReportPageProps) {
   const { user, idToken, getFreshToken } = useAuth();
   const [scan, setScan] = useState<ScanRun | null>(null);
@@ -194,6 +247,7 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
   const [domainSevFilter, setDomainSevFilter] = useState<'ALL' | 'HIGH_CRIT' | 'MEDIUM_LOW' | 'INFO'>('ALL');
   const [expandedIssueIds, setExpandedIssueIds] = useState<Set<string>>(new Set());
   const [copiedMarkdown, setCopiedMarkdown] = useState(false);
+  const [copiedFixPrompt, setCopiedFixPrompt] = useState(false);
   const [copiedAuditJson, setCopiedAuditJson] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [rerunning, setRerunning] = useState(false);
@@ -359,6 +413,14 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
     await navigator.clipboard.writeText(buildMarkdownReport(scan, scanDiff));
     setCopiedMarkdown(true);
     setTimeout(() => setCopiedMarkdown(false), 2000);
+  };
+
+  const handleCopyFixPrompt = async () => {
+    if (!scan) return;
+    const effectiveReport = auditReport ?? scan.summary?.auditReport ?? null;
+    await navigator.clipboard.writeText(buildAgentFixPrompt(scan, effectiveReport));
+    setCopiedFixPrompt(true);
+    setTimeout(() => setCopiedFixPrompt(false), 2000);
   };
 
   const handleCopyAuditJson = async () => {
@@ -721,6 +783,23 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFixPrompt()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {copiedFixPrompt ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      Copied Fix Prompt
+                    </>
+                  ) : (
+                    <>
+                      <Terminal className="w-3.5 h-3.5" />
+                      Copy Fix Prompt
+                    </>
+                  )}
+                </button>
                 <button
                   type="button"
                   onClick={() => void handleCopyMarkdown()}
@@ -1246,6 +1325,59 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
               )}
             </section>
           )}
+
+          {/* Live Internet Market Signals & Competitors (Idea / Business Stage) */}
+          {effectiveReport && (() => {
+            const marketSummaryEv = effectiveReport.evidence.find((e) => e.id === 'ev_biz_market_30d');
+            const signalLinks = effectiveReport.evidence.filter(
+              (e) => e.source.startsWith('market-') || e.source === 'shipcheck-competitor-probe'
+            );
+            if (!marketSummaryEv && signalLinks.length === 0) return null;
+            return (
+              <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-6 sm:p-8 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                    Live Internet Demand &amp; Competitors
+                  </h2>
+                  {marketSummaryEv?.excerpt && (
+                    <span className="text-xs font-mono text-zinc-600 dark:text-zinc-300">
+                      {marketSummaryEv.excerpt}
+                    </span>
+                  )}
+                </div>
+                {signalLinks.length > 0 && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {signalLinks.slice(0, 6).map((item) => {
+                      const safeHref = item.locator && /^https?:\/\//i.test(item.locator) ? item.locator : null;
+                      return (
+                        <div
+                          key={item.id}
+                          className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60 p-3.5 space-y-1 text-xs"
+                        >
+                          <div className="font-mono text-[11px] uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                            {item.source.replace(/^market-/, '').replace(/^shipcheck-/, '')}
+                          </div>
+                          <div className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
+                            {item.excerpt || item.locator}
+                          </div>
+                          {safeHref && (
+                            <a
+                              href={safeHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block font-mono text-[11px] text-emerald-700 dark:text-emerald-400 hover:underline truncate"
+                            >
+                              {safeHref}
+                            </a>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
 
           {/* Evidence-Backed Verification Ledger (AuditReport v1.0.0) */}
           {(auditReport ?? scan.summary?.auditReport) && (() => {

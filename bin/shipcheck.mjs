@@ -7813,6 +7813,137 @@ function formatAuditReportMarkdown(report, targetLabel) {
   }
   return lines.join("\n");
 }
+function formatAuditReportFixPrompt(report, targetLabel) {
+  const verdictLabel = formatVerdictLabel(report.verdict);
+  if (report.findings.length === 0) {
+    const unassessed = report.checks.filter((c) => c.status === "unassessed" || c.status === "error");
+    if (unassessed.length > 0) {
+      return [
+        `Verify the following unassessed ShipCheck checks for "${targetLabel}" (Verdict: ${verdictLabel}):`,
+        ...unassessed.map((c, idx) => `${idx + 1}. ${c.id}: ${c.reason || c.title || "Missing required verification evidence"}`)
+      ].join("\n");
+    }
+    return `All ShipCheck checks passed for "${targetLabel}" (Verdict: ${verdictLabel}). No fixes required.`;
+  }
+  const evidenceMap = new Map(report.evidence.map((e) => [e.id, e]));
+  const lines = [
+    `Fix the following ${report.findings.length} ShipCheck finding(s) for "${targetLabel}" (Verdict: ${verdictLabel}):`,
+    ""
+  ];
+  report.findings.forEach((f, idx) => {
+    const firstEv = f.evidenceIds.map((id) => evidenceMap.get(id)).find(Boolean);
+    const locator = firstEv?.locator ? ` | Location: ${firstEv.locator}` : "";
+    lines.push(
+      `${idx + 1}. [${f.severity.toUpperCase()}${f.blocker ? " \xB7 BLOCKER" : ""}] ${f.ruleId}${locator}`,
+      `   Issue: ${f.title}`,
+      `   Fix: ${f.remediation}`
+    );
+    if (f.verificationCriteria.length > 0) {
+      lines.push(`   Verify: ${f.verificationCriteria[0]}`);
+    }
+    lines.push("");
+  });
+  return lines.join("\n").trimEnd();
+}
+var HOOK_START_MARKER = "# >>> shipcheck pre-push hook";
+var HOOK_END_MARKER = "# <<< shipcheck pre-push hook";
+function managePrePushHook(rootDir, action) {
+  let hooksDir = "";
+  try {
+    const gitHooks = execFileSync("git", ["rev-parse", "--git-path", "hooks"], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    hooksDir = path4.isAbsolute(gitHooks) ? gitHooks : path4.resolve(rootDir, gitHooks);
+  } catch {
+    const fallbackGit = path4.join(rootDir, ".git");
+    if (!fs4.existsSync(fallbackGit)) {
+      return {
+        ok: false,
+        hookPath: path4.join(rootDir, ".git", "hooks", "pre-push"),
+        message: `Not a git repository (${rootDir}). Run "git init" first.`,
+        installed: false
+      };
+    }
+    hooksDir = path4.join(fallbackGit, "hooks");
+  }
+  const hookPath = path4.join(hooksDir, "pre-push");
+  const existing = fs4.existsSync(hookPath) ? fs4.readFileSync(hookPath, "utf8") : "";
+  const hasMarker = existing.includes(HOOK_START_MARKER);
+  if (action === "status") {
+    return {
+      ok: true,
+      hookPath,
+      installed: hasMarker,
+      message: hasMarker ? `ShipCheck pre-push hook is installed at ${hookPath}` : `ShipCheck pre-push hook is not installed (${hookPath})`
+    };
+  }
+  const stripManagedBlock = (raw) => {
+    const escapedStart = HOOK_START_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escapedEnd = HOOK_END_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`\\n?${escapedStart}[\\s\\S]*?${escapedEnd}\\n?`, "g");
+    return raw.replace(pattern, "\n").trim();
+  };
+  if (action === "uninstall") {
+    if (!hasMarker) {
+      return {
+        ok: true,
+        hookPath,
+        installed: false,
+        message: "No ShipCheck pre-push hook found to remove."
+      };
+    }
+    const cleaned = stripManagedBlock(existing);
+    if (!cleaned || cleaned === "#!/bin/sh" || cleaned === "#!/usr/bin/env sh") {
+      fs4.rmSync(hookPath, { force: true });
+    } else {
+      fs4.writeFileSync(hookPath, `${cleaned}
+`, { mode: 493 });
+    }
+    return {
+      ok: true,
+      hookPath,
+      installed: false,
+      message: `Removed ShipCheck pre-push hook from ${hookPath}`
+    };
+  }
+  const managedBlock = [
+    HOOK_START_MARKER,
+    'echo "[shipcheck] Running pre-push secret & safety check..."',
+    'if [ -x "./node_modules/.bin/shipcheck" ]; then',
+    "  ./node_modules/.bin/shipcheck . --fail-on critical --no-save",
+    'elif [ -f "./packages/shipcheck-cli/dist/shipcheck.mjs" ]; then',
+    "  node ./packages/shipcheck-cli/dist/shipcheck.mjs . --fail-on critical --no-save",
+    'elif [ -f "./bin/shipcheck.mjs" ]; then',
+    "  node ./bin/shipcheck.mjs . --fail-on critical --no-save",
+    "else",
+    "  npx --yes @brusnyak/shipcheck . --fail-on critical --no-save",
+    "fi",
+    HOOK_END_MARKER
+  ].join("\n");
+  fs4.mkdirSync(hooksDir, { recursive: true });
+  const baseBody = existing ? stripManagedBlock(existing) : "";
+  const nextContent = baseBody ? `${baseBody}
+
+${managedBlock}
+` : `#!/usr/bin/env sh
+set -e
+
+${managedBlock}
+`;
+  fs4.writeFileSync(hookPath, nextContent, { mode: 493 });
+  try {
+    fs4.chmodSync(hookPath, 493);
+  } catch {
+  }
+  return {
+    ok: true,
+    hookPath,
+    installed: true,
+    message: `Installed ShipCheck pre-push hook at ${hookPath}`
+  };
+}
 function printAuditReportTerminal(report, targetLabel) {
   const passed = report.checks.filter((c) => c.status === "passed").length;
   const failed = report.checks.filter((c) => c.status === "failed").length;
@@ -7826,6 +7957,17 @@ ShipCheck Audit \u2014 ${targetLabel}`);
   for (const check of report.checks) {
     const tag = check.status === "passed" ? "[PASS]" : check.status === "failed" ? "[FAIL]" : check.status === "not_applicable" ? "[N/A ]" : "[UNVR]";
     console.log(`  ${tag} ${check.id}${check.reason ? ` \u2014 ${check.reason}` : ""}`);
+  }
+  const signalHighlights = report.evidence.filter(
+    (ev) => ev.id === "ev_biz_market_30d" || ev.source.startsWith("market-") || ev.source === "shipcheck-competitor-probe" || ev.source === "shipcheck-offer-inspector"
+  );
+  if (signalHighlights.length > 0) {
+    console.log("\nSignals & Evidence:");
+    for (const ev of signalHighlights.slice(0, 8)) {
+      const label = ev.source.replace(/^market-/, "").replace(/^shipcheck-/, "");
+      const loc = ev.locator && /^https?:\/\//i.test(ev.locator) ? ` (${ev.locator})` : "";
+      console.log(`  [${label}] ${ev.excerpt || ev.locator || ev.id}${loc}`);
+    }
   }
   if (report.findings.length > 0) {
     console.log("\nFindings:");
@@ -7847,7 +7989,9 @@ ShipCheck Audit \u2014 ${targetLabel}`);
   console.log("");
 }
 function outputAuditReport(report, targetLabel, format, legacy, targetDir) {
-  if (format === "json") {
+  if (format === "prompt") {
+    console.log(formatAuditReportFixPrompt(report, targetLabel));
+  } else if (format === "json") {
     console.log(JSON.stringify(report, null, 2));
   } else if (format === "sarif") {
     if (legacy && targetDir) {
@@ -7926,6 +8070,8 @@ function extractPositionalArgs(argv) {
     "--competitor",
     "--segment",
     "--stage",
+    "--idea",
+    "--days",
     "--dev",
     "--web",
     "--biz",
@@ -7951,25 +8097,29 @@ function printHelp() {
   console.log(`ShipCheck CLI \u2014 Evidence-First Verification Gate (Schema v${AUDIT_SCHEMA_VERSION})
 
 Quick Start:
-  npx @brusnyak/shipcheck .     Static repo audit (safe; never runs repo scripts)
-  npx . --with-native           Full repo audit + native typecheck/test suite
-  npx . --live                  Static repo audit + boot app & run live Playwright audit
-  npx . https://your-app.com    Live website, video/audio & Web Vitals runtime audit
-  npx . audit business --idea "ai invoice reminder" --days 30
-  npx . eval                    Run 16-case ground-truth verification eval suite
+  npx @brusnyak/shipcheck .                   Static repo audit (safe; never runs repo scripts)
+  npx @brusnyak/shipcheck idea "your topic"   Live 30d+12m demand + competitor pricing probe
+  npx . --with-native                         Full repo audit + native typecheck/test suite
+  npx . --live                                Static repo audit + boot app & run live Playwright audit
+  npx . https://your-app.com                  Live website, video/audio & Web Vitals runtime audit
+  npx . --fix-prompt                          Copy-ready fix prompt for Claude Code / Cursor / Codex
+  npx . hook install                          Install 2s pre-push git secret/safety hook
+  npx . eval                                  Run 16-case ground-truth verification eval suite
 
 Commands:
-  shipcheck scan [dir] [--with-native] [--live] [--start "<cmd>"] [--url <url>] [--ingest <sarif>] [--format terminal|json|markdown|sarif]
-  shipcheck verify --against <git-ref> [--with-native] [--format terminal|json|markdown]
-  shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--format terminal|json|markdown|sarif]
+  shipcheck scan [dir] [--with-native] [--live] [--start "<cmd>"] [--url <url>] [--ingest <sarif>] [--fix-prompt] [--format terminal|json|markdown|sarif|prompt]
+  shipcheck idea "<topic>" [--days 30] [--competitor <url>] [--segment smb|mid_market|enterprise] [--fix-prompt]
+  shipcheck hook <install|uninstall|status>
+  shipcheck verify --against <git-ref> [--with-native] [--fix-prompt] [--format terminal|json|markdown|prompt]
+  shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--fix-prompt]
   shipcheck audit business [<offer.md|offer.json|url>] [--idea "<query>"] [--days <n>] [--competitor <url>] [--segment smb|mid_market|enterprise] [--stage launched|prelaunch|idea] [--allow-local]
   shipcheck audit automation <workflow.json|mcp-url|dir> [--execute-drills] [--mcp-token <token>] [--allow-local]
   shipcheck audit launch <target> [--live] [--start "<cmd>"] [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
   shipcheck eval [--format terminal|json]
-  shipcheck ingest <sarif-file> [--format terminal|json|markdown]
+  shipcheck ingest <sarif-file> [--fix-prompt] [--format terminal|json|markdown|prompt]
   shipcheck gate [--policy release|standard|strict] [audit-id]
-  shipcheck report [--format terminal|json|markdown|sarif] [audit-id]
-  shipcheck recheck [audit-id] [--with-native] [--execute-drills] [--format terminal|json|markdown]
+  shipcheck report [--fix-prompt] [--format terminal|json|markdown|sarif|prompt] [audit-id]
+  shipcheck recheck [audit-id] [--with-native] [--execute-drills] [--fix-prompt] [--format terminal|json|markdown|prompt]
 
 Exit codes:
   0  Policy passed (READY or allowed NEEDS WORK)
@@ -7994,8 +8144,10 @@ async function runCli(argv) {
     printHelp();
     return 0;
   }
-  const format = extractFlagValue(argv, "--format") || "terminal";
-  if (!["terminal", "json", "markdown", "sarif"].includes(format)) {
+  const fixPromptMode = argv.includes("--fix-prompt");
+  const rawFormat = fixPromptMode ? "prompt" : extractFlagValue(argv, "--format") || "terminal";
+  const format = rawFormat;
+  if (!["terminal", "json", "markdown", "sarif", "prompt"].includes(format)) {
     console.error(`Unsupported format: ${format}`);
     return 2;
   }
@@ -8016,6 +8168,8 @@ async function runCli(argv) {
     "scan",
     "verify",
     "audit",
+    "idea",
+    "hook",
     "eval",
     "ingest",
     "gate",
@@ -8025,15 +8179,39 @@ async function runCli(argv) {
   const firstPos = positionals[0];
   let subcommand = "scan";
   let args = positionals;
+  let forcedIdeaTopic;
   if (firstPos && (firstPos.startsWith("http://") || firstPos.startsWith("https://"))) {
     subcommand = "audit";
     args = ["website", firstPos, ...positionals.slice(1)];
   } else if (firstPos && (firstPos.endsWith(".sarif") || firstPos.endsWith(".sarif.json"))) {
     subcommand = "ingest";
     args = positionals;
+  } else if (firstPos === "idea") {
+    const ideaTopic = extractFlagValue(argv, "--idea") || positionals.slice(1).join(" ").trim();
+    if (!ideaTopic) {
+      console.error('Usage: shipcheck idea "<topic>" [--days 30] [--competitor <url>] [--fix-prompt]');
+      return 2;
+    }
+    subcommand = "audit";
+    args = ["business", ideaTopic];
+    forcedIdeaTopic = ideaTopic;
   } else if (firstPos && knownSubcommands.has(firstPos)) {
     subcommand = firstPos;
     args = positionals.slice(1);
+  }
+  if (subcommand === "hook") {
+    const action = args[0] || "status";
+    if (!["install", "uninstall", "status"].includes(action)) {
+      console.error("Usage: shipcheck hook <install|uninstall|status>");
+      return 2;
+    }
+    const res = managePrePushHook(process.cwd(), action);
+    if (!res.ok) {
+      console.error(res.message);
+      return 2;
+    }
+    console.log(res.message);
+    return 0;
   }
   if (subcommand === "eval") {
     try {
@@ -8138,7 +8316,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
   }
   if (subcommand === "audit") {
     const domain = args[0];
-    const ideaFlag = extractFlagValue(argv, "--idea");
+    const ideaFlag = forcedIdeaTopic || extractFlagValue(argv, "--idea");
     const daysFlag = extractFlagValue(argv, "--days");
     const target = args[1] || (domain === "business" && ideaFlag ? ideaFlag : void 0);
     if (!domain || !target) {
@@ -8166,7 +8344,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
       try {
         const competitorFlags = extractAllFlagValues(argv, "--competitor");
         const segmentFlag = extractFlagValue(argv, "--segment");
-        const stageFlag = extractFlagValue(argv, "--stage");
+        const stageFlag = forcedIdeaTopic ? "idea" : extractFlagValue(argv, "--stage");
         const parsedDays = daysFlag ? Number(daysFlag) : void 0;
         const lookbackDays = parsedDays && Number.isFinite(parsedDays) ? parsedDays : void 0;
         let bizInput;
@@ -8683,6 +8861,8 @@ if (isMain) {
 }
 export {
   computeTargetFingerprint,
+  formatAuditReportFixPrompt,
+  managePrePushHook,
   scanCodebaseDirectory,
   withBootedLocalApp
 };

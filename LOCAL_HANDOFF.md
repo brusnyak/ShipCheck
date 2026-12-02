@@ -25,7 +25,9 @@ npx tsx scripts/shipcheck-code.ts audit launch . --live --biz offer.md --auto . 
 ```bash
 npm run build:cli                              # Rebuild bin/shipcheck.mjs + packages/shipcheck-cli/dist/shipcheck.mjs
 npx ./packages/shipcheck-cli /path/to/repo     # Run standalone against any external project
-npx ./packages/shipcheck-cli audit business --idea "ai invoice reminder" --days 30
+npx ./packages/shipcheck-cli idea "ai invoice reminder" --days 30
+npx . --fix-prompt                             # Copy-ready fix prompt for coding agents
+npx . hook install                             # Install 2s pre-push git hook
 npx . --with-native                            # Static + npm run lint + npm test (plus Go/Rust/Python fallbacks)
 npx . --live --max-pages 2                     # Static Dev checks + boot local app + Playwright audit
 npx . --live --start "npm run dev" --max-pages 2
@@ -72,6 +74,6 @@ Workflow for tuning rules from real experience:
 ```bash
 npm run lint         # TypeScript check (tsc --noEmit)
 npm run build        # Compiles bin/shipcheck.mjs + Vite frontend bundle
-npm test             # 48 Vitest tests (unit + 16-case eval + API integration)
+npm test             # 50 Vitest tests (unit + 16-case eval + API integration)
 npm run test:e2e     # 3 Playwright Chromium E2E tests (Website + Business + Automation UI)
 ```

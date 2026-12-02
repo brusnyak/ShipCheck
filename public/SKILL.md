@@ -33,8 +33,8 @@ curl -sS -X POST "${SHIPCHECK_URL:-http://127.0.0.1:3000}/api/mcp" \
 
 ```bash
 npx @brusnyak/shipcheck . --with-native
-npx tsx scripts/shipcheck-code.ts . --live --with-native --max-pages 3
-npx tsx scripts/shipcheck-code.ts audit business --idea "ai invoice reminder" --days 30
+npx @brusnyak/shipcheck idea "ai invoice reminder" --days 30
+npx tsx scripts/shipcheck-code.ts . --live --with-native --max-pages 3 --fix-prompt
 npx tsx scripts/shipcheck-code.ts audit business https://your-app.com --stage prelaunch
 npx tsx scripts/shipcheck-code.ts audit automation http://127.0.0.1:3000/api/mcp --allow-local
 npx tsx scripts/shipcheck-code.ts audit launch . --live --biz offer.md --auto . --allow-local

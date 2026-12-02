@@ -91,8 +91,10 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
      ```bash
      npx tsx scripts/shipcheck-code.ts . --with-native --no-save
      npx tsx scripts/shipcheck-code.ts . --live --max-pages 3 --no-save
+     npx tsx scripts/shipcheck-code.ts . --fix-prompt
+     npx tsx scripts/shipcheck-code.ts idea "ai invoice reminder" --days 30
+     npx tsx scripts/shipcheck-code.ts hook install
      npx tsx scripts/shipcheck-code.ts audit website https://your-app.com
-     npx tsx scripts/shipcheck-code.ts audit business --idea "ai invoice reminder" --days 30
      npx tsx scripts/shipcheck-code.ts audit business https://your-app.com --stage prelaunch
      npx tsx scripts/shipcheck-code.ts audit automation http://127.0.0.1:3000/api/mcp --allow-local
      npx tsx scripts/shipcheck-code.ts audit launch . --live --biz offer.md --auto . --allow-local
@@ -103,7 +105,7 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
      ```bash
      npm run build:cli
      npx ./packages/shipcheck-cli /path/to/any-repo
-     npx ./packages/shipcheck-cli audit business --idea "ai invoice reminder" --days 30
+     npx ./packages/shipcheck-cli idea "ai invoice reminder" --days 30
      npx . --with-native
      npx . --live --max-pages 2
      npx . eval
@@ -116,7 +118,7 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
 
 - **TypeScript check:** `npm run lint` (`tsc --noEmit`)
 - **Build CLI bundle + Vite frontend:** `npm run build`
-- **Unit, 16-case ground-truth eval, and API integration tests (48 tests):** `npm test`
+- **Unit, 16-case ground-truth eval, and API integration tests (50 tests):** `npm test`
 - **Standalone eval benchmark (`shared/policyBenchmarks.ts`):** `npx tsx scripts/shipcheck-code.ts eval`
 - **Playwright E2E tests (3 browser E2E scenarios):** `npm run test:e2e`
 

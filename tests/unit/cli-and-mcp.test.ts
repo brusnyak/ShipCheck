@@ -10,7 +10,13 @@ import {
 } from '../../backend/src/scanner/automationEngine.ts';
 import { resolveChromiumExecutablePath } from '../../backend/src/scanner/browserResolver.ts';
 import { runBusinessAudit } from '../../backend/src/scanner/businessEngine.ts';
-import { scanCodebaseDirectory, withBootedLocalApp } from '../../scripts/shipcheck-code.ts';
+import { execFileSync } from 'node:child_process';
+import {
+  formatAuditReportFixPrompt,
+  managePrePushHook,
+  scanCodebaseDirectory,
+  withBootedLocalApp,
+} from '../../scripts/shipcheck-code.ts';
 
 const tmpDirs: string[] = [];
 
@@ -214,5 +220,83 @@ export async function runLoop() {
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
+  });
+});
+
+describe('CLI Developer Ergonomics (--fix-prompt & pre-push git hook)', () => {
+  it('formats actionable copy-ready fix prompts with file/locator, remediation, and verify criteria', () => {
+    const prompt = formatAuditReportFixPrompt(
+      {
+        schemaVersion: '1.0.0',
+        id: 'audit_prompt_1',
+        targetFingerprint: 'fs:123',
+        domains: ['development'],
+        policyVersion: '2026.12',
+        verdict: 'blocked',
+        checks: [{ id: 'dev/secret-scan', required: true, status: 'failed', evidenceIds: ['ev1'] }],
+        findings: [
+          {
+            id: 'f1',
+            ruleId: 'code/hardcoded-stripe-secret',
+            domain: 'development',
+            title: 'Hardcoded Stripe key',
+            description: 'Found secret in src/pay.ts',
+            severity: 'critical',
+            confidence: 'high',
+            blocker: true,
+            evidenceIds: ['ev1'],
+            remediation: 'Move secret into process.env.STRIPE_SECRET_KEY.',
+            verificationCriteria: ['Re-run scan with 0 critical findings.'],
+          },
+        ],
+        evidence: [
+          {
+            id: 'ev1',
+            kind: 'source',
+            source: 'static-scan',
+            capturedAt: new Date().toISOString(),
+            locator: 'src/pay.ts:12',
+            confidence: 'high',
+          },
+        ],
+        limitations: [],
+        assumptions: [],
+        startedAt: new Date().toISOString(),
+      },
+      'my-repo'
+    );
+
+    expect(prompt).toContain('code/hardcoded-stripe-secret');
+    expect(prompt).toContain('Location: src/pay.ts:12');
+    expect(prompt).toContain('Fix: Move secret into process.env.STRIPE_SECRET_KEY.');
+    expect(prompt).toContain('Verify: Re-run scan with 0 critical findings.');
+  });
+
+  it('installs and uninstalls the pre-push hook cleanly while preserving existing user hook scripts', () => {
+    const repo = makeTempDir('shipcheck-git-hook-');
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+
+    const hookPath = path.join(repo, '.git', 'hooks', 'pre-push');
+    fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+    fs.writeFileSync(hookPath, '#!/usr/bin/env sh\necho "custom hook"\n', { mode: 0o755 });
+
+    const installRes = managePrePushHook(repo, 'install');
+    expect(installRes.ok).toBe(true);
+    expect(installRes.installed).toBe(true);
+
+    const installedBody = fs.readFileSync(hookPath, 'utf8');
+    expect(installedBody).toContain('echo "custom hook"');
+    expect(installedBody).toContain('--fail-on critical');
+
+    const statusRes = managePrePushHook(repo, 'status');
+    expect(statusRes.installed).toBe(true);
+
+    const uninstallRes = managePrePushHook(repo, 'uninstall');
+    expect(uninstallRes.ok).toBe(true);
+    expect(uninstallRes.installed).toBe(false);
+
+    const remainingBody = fs.readFileSync(hookPath, 'utf8');
+    expect(remainingBody).toContain('echo "custom hook"');
+    expect(remainingBody).not.toContain('--fail-on critical');
   });
 });

@@ -47,7 +47,7 @@ import {
   type ScanRunRecord,
 } from '../backend/src/types.ts';
 
-type CliFormat = 'terminal' | 'json' | 'sarif' | 'markdown';
+type CliFormat = 'terminal' | 'json' | 'sarif' | 'markdown' | 'prompt';
 type FailThreshold = 'none' | 'critical' | 'warning';
 
 interface StaticFinding extends ScanIssueInput {
@@ -1564,6 +1564,151 @@ function formatAuditReportMarkdown(report: AuditReport, targetLabel: string): st
   return lines.join('\n');
 }
 
+export function formatAuditReportFixPrompt(report: AuditReport, targetLabel: string): string {
+  const verdictLabel = formatVerdictLabel(report.verdict);
+  if (report.findings.length === 0) {
+    const unassessed = report.checks.filter((c) => c.status === 'unassessed' || c.status === 'error');
+    if (unassessed.length > 0) {
+      return [
+        `Verify the following unassessed ShipCheck checks for "${targetLabel}" (Verdict: ${verdictLabel}):`,
+        ...unassessed.map((c, idx) => `${idx + 1}. ${c.id}: ${c.reason || c.title || 'Missing required verification evidence'}`),
+      ].join('\n');
+    }
+    return `All ShipCheck checks passed for "${targetLabel}" (Verdict: ${verdictLabel}). No fixes required.`;
+  }
+
+  const evidenceMap = new Map(report.evidence.map((e) => [e.id, e]));
+  const lines: string[] = [
+    `Fix the following ${report.findings.length} ShipCheck finding(s) for "${targetLabel}" (Verdict: ${verdictLabel}):`,
+    '',
+  ];
+
+  report.findings.forEach((f, idx) => {
+    const firstEv = f.evidenceIds.map((id) => evidenceMap.get(id)).find(Boolean);
+    const locator = firstEv?.locator ? ` | Location: ${firstEv.locator}` : '';
+    lines.push(
+      `${idx + 1}. [${f.severity.toUpperCase()}${f.blocker ? ' · BLOCKER' : ''}] ${f.ruleId}${locator}`,
+      `   Issue: ${f.title}`,
+      `   Fix: ${f.remediation}`
+    );
+    if (f.verificationCriteria.length > 0) {
+      lines.push(`   Verify: ${f.verificationCriteria[0]}`);
+    }
+    lines.push('');
+  });
+
+  return lines.join('\n').trimEnd();
+}
+
+const HOOK_START_MARKER = '# >>> shipcheck pre-push hook';
+const HOOK_END_MARKER = '# <<< shipcheck pre-push hook';
+
+export function managePrePushHook(
+  rootDir: string,
+  action: 'install' | 'uninstall' | 'status'
+): { ok: boolean; hookPath: string; message: string; installed: boolean } {
+  let hooksDir = '';
+  try {
+    const gitHooks = execFileSync('git', ['rev-parse', '--git-path', 'hooks'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    hooksDir = path.isAbsolute(gitHooks) ? gitHooks : path.resolve(rootDir, gitHooks);
+  } catch {
+    const fallbackGit = path.join(rootDir, '.git');
+    if (!fs.existsSync(fallbackGit)) {
+      return {
+        ok: false,
+        hookPath: path.join(rootDir, '.git', 'hooks', 'pre-push'),
+        message: `Not a git repository (${rootDir}). Run "git init" first.`,
+        installed: false,
+      };
+    }
+    hooksDir = path.join(fallbackGit, 'hooks');
+  }
+
+  const hookPath = path.join(hooksDir, 'pre-push');
+  const existing = fs.existsSync(hookPath) ? fs.readFileSync(hookPath, 'utf8') : '';
+  const hasMarker = existing.includes(HOOK_START_MARKER);
+
+  if (action === 'status') {
+    return {
+      ok: true,
+      hookPath,
+      installed: hasMarker,
+      message: hasMarker
+        ? `ShipCheck pre-push hook is installed at ${hookPath}`
+        : `ShipCheck pre-push hook is not installed (${hookPath})`,
+    };
+  }
+
+  const stripManagedBlock = (raw: string): string => {
+    const escapedStart = HOOK_START_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedEnd = HOOK_END_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`\\n?${escapedStart}[\\s\\S]*?${escapedEnd}\\n?`, 'g');
+    return raw.replace(pattern, '\n').trim();
+  };
+
+  if (action === 'uninstall') {
+    if (!hasMarker) {
+      return {
+        ok: true,
+        hookPath,
+        installed: false,
+        message: 'No ShipCheck pre-push hook found to remove.',
+      };
+    }
+    const cleaned = stripManagedBlock(existing);
+    if (!cleaned || cleaned === '#!/bin/sh' || cleaned === '#!/usr/bin/env sh') {
+      fs.rmSync(hookPath, { force: true });
+    } else {
+      fs.writeFileSync(hookPath, `${cleaned}\n`, { mode: 0o755 });
+    }
+    return {
+      ok: true,
+      hookPath,
+      installed: false,
+      message: `Removed ShipCheck pre-push hook from ${hookPath}`,
+    };
+  }
+
+  const managedBlock = [
+    HOOK_START_MARKER,
+    'echo "[shipcheck] Running pre-push secret & safety check..."',
+    'if [ -x "./node_modules/.bin/shipcheck" ]; then',
+    '  ./node_modules/.bin/shipcheck . --fail-on critical --no-save',
+    'elif [ -f "./packages/shipcheck-cli/dist/shipcheck.mjs" ]; then',
+    '  node ./packages/shipcheck-cli/dist/shipcheck.mjs . --fail-on critical --no-save',
+    'elif [ -f "./bin/shipcheck.mjs" ]; then',
+    '  node ./bin/shipcheck.mjs . --fail-on critical --no-save',
+    'else',
+    '  npx --yes @brusnyak/shipcheck . --fail-on critical --no-save',
+    'fi',
+    HOOK_END_MARKER,
+  ].join('\n');
+
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const baseBody = existing ? stripManagedBlock(existing) : '';
+  const nextContent = baseBody
+    ? `${baseBody}\n\n${managedBlock}\n`
+    : `#!/usr/bin/env sh\nset -e\n\n${managedBlock}\n`;
+
+  fs.writeFileSync(hookPath, nextContent, { mode: 0o755 });
+  try {
+    fs.chmodSync(hookPath, 0o755);
+  } catch {
+    // ignore chmod restrictions on non-POSIX filesystems
+  }
+
+  return {
+    ok: true,
+    hookPath,
+    installed: true,
+    message: `Installed ShipCheck pre-push hook at ${hookPath}`,
+  };
+}
+
 function printAuditReportTerminal(report: AuditReport, targetLabel: string): void {
   const passed = report.checks.filter((c) => c.status === 'passed').length;
   const failed = report.checks.filter((c) => c.status === 'failed').length;
@@ -1585,6 +1730,22 @@ function printAuditReportTerminal(report: AuditReport, targetLabel: string): voi
             ? '[N/A ]'
             : '[UNVR]';
     console.log(`  ${tag} ${check.id}${check.reason ? ` — ${check.reason}` : ''}`);
+  }
+
+  const signalHighlights = report.evidence.filter(
+    (ev) =>
+      ev.id === 'ev_biz_market_30d' ||
+      ev.source.startsWith('market-') ||
+      ev.source === 'shipcheck-competitor-probe' ||
+      ev.source === 'shipcheck-offer-inspector'
+  );
+  if (signalHighlights.length > 0) {
+    console.log('\nSignals & Evidence:');
+    for (const ev of signalHighlights.slice(0, 8)) {
+      const label = ev.source.replace(/^market-/, '').replace(/^shipcheck-/, '');
+      const loc = ev.locator && /^https?:\/\//i.test(ev.locator) ? ` (${ev.locator})` : '';
+      console.log(`  [${label}] ${ev.excerpt || ev.locator || ev.id}${loc}`);
+    }
   }
 
   if (report.findings.length > 0) {
@@ -1615,7 +1776,9 @@ function outputAuditReport(
   legacy?: ReturnType<typeof scanCodebaseDirectory>,
   targetDir?: string
 ): void {
-  if (format === 'json') {
+  if (format === 'prompt') {
+    console.log(formatAuditReportFixPrompt(report, targetLabel));
+  } else if (format === 'json') {
     console.log(JSON.stringify(report, null, 2));
   } else if (format === 'sarif') {
     if (legacy && targetDir) {
@@ -1698,6 +1861,8 @@ function extractPositionalArgs(argv: string[]): string[] {
     '--competitor',
     '--segment',
     '--stage',
+    '--idea',
+    '--days',
     '--dev',
     '--web',
     '--biz',
@@ -1724,25 +1889,29 @@ function printHelp(): void {
   console.log(`ShipCheck CLI — Evidence-First Verification Gate (Schema v${AUDIT_SCHEMA_VERSION})
 
 Quick Start:
-  npx @brusnyak/shipcheck .     Static repo audit (safe; never runs repo scripts)
-  npx . --with-native           Full repo audit + native typecheck/test suite
-  npx . --live                  Static repo audit + boot app & run live Playwright audit
-  npx . https://your-app.com    Live website, video/audio & Web Vitals runtime audit
-  npx . audit business --idea "ai invoice reminder" --days 30
-  npx . eval                    Run 16-case ground-truth verification eval suite
+  npx @brusnyak/shipcheck .                   Static repo audit (safe; never runs repo scripts)
+  npx @brusnyak/shipcheck idea "your topic"   Live 30d+12m demand + competitor pricing probe
+  npx . --with-native                         Full repo audit + native typecheck/test suite
+  npx . --live                                Static repo audit + boot app & run live Playwright audit
+  npx . https://your-app.com                  Live website, video/audio & Web Vitals runtime audit
+  npx . --fix-prompt                          Copy-ready fix prompt for Claude Code / Cursor / Codex
+  npx . hook install                          Install 2s pre-push git secret/safety hook
+  npx . eval                                  Run 16-case ground-truth verification eval suite
 
 Commands:
-  shipcheck scan [dir] [--with-native] [--live] [--start "<cmd>"] [--url <url>] [--ingest <sarif>] [--format terminal|json|markdown|sarif]
-  shipcheck verify --against <git-ref> [--with-native] [--format terminal|json|markdown]
-  shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--format terminal|json|markdown|sarif]
+  shipcheck scan [dir] [--with-native] [--live] [--start "<cmd>"] [--url <url>] [--ingest <sarif>] [--fix-prompt] [--format terminal|json|markdown|sarif|prompt]
+  shipcheck idea "<topic>" [--days 30] [--competitor <url>] [--segment smb|mid_market|enterprise] [--fix-prompt]
+  shipcheck hook <install|uninstall|status>
+  shipcheck verify --against <git-ref> [--with-native] [--fix-prompt] [--format terminal|json|markdown|prompt]
+  shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--fix-prompt]
   shipcheck audit business [<offer.md|offer.json|url>] [--idea "<query>"] [--days <n>] [--competitor <url>] [--segment smb|mid_market|enterprise] [--stage launched|prelaunch|idea] [--allow-local]
   shipcheck audit automation <workflow.json|mcp-url|dir> [--execute-drills] [--mcp-token <token>] [--allow-local]
   shipcheck audit launch <target> [--live] [--start "<cmd>"] [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
   shipcheck eval [--format terminal|json]
-  shipcheck ingest <sarif-file> [--format terminal|json|markdown]
+  shipcheck ingest <sarif-file> [--fix-prompt] [--format terminal|json|markdown|prompt]
   shipcheck gate [--policy release|standard|strict] [audit-id]
-  shipcheck report [--format terminal|json|markdown|sarif] [audit-id]
-  shipcheck recheck [audit-id] [--with-native] [--execute-drills] [--format terminal|json|markdown]
+  shipcheck report [--fix-prompt] [--format terminal|json|markdown|sarif|prompt] [audit-id]
+  shipcheck recheck [audit-id] [--with-native] [--execute-drills] [--fix-prompt] [--format terminal|json|markdown|prompt]
 
 Exit codes:
   0  Policy passed (READY or allowed NEEDS WORK)
@@ -1774,8 +1943,10 @@ async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
-  const format = (extractFlagValue(argv, '--format') || 'terminal') as CliFormat;
-  if (!['terminal', 'json', 'markdown', 'sarif'].includes(format)) {
+  const fixPromptMode = argv.includes('--fix-prompt');
+  const rawFormat = fixPromptMode ? 'prompt' : extractFlagValue(argv, '--format') || 'terminal';
+  const format = rawFormat as CliFormat;
+  if (!['terminal', 'json', 'markdown', 'sarif', 'prompt'].includes(format)) {
     console.error(`Unsupported format: ${format}`);
     return 2;
   }
@@ -1798,6 +1969,8 @@ async function runCli(argv: string[]): Promise<number> {
     'scan',
     'verify',
     'audit',
+    'idea',
+    'hook',
     'eval',
     'ingest',
     'gate',
@@ -1807,6 +1980,7 @@ async function runCli(argv: string[]): Promise<number> {
   const firstPos = positionals[0];
   let subcommand = 'scan';
   let args = positionals;
+  let forcedIdeaTopic: string | undefined;
 
   if (firstPos && (firstPos.startsWith('http://') || firstPos.startsWith('https://'))) {
     subcommand = 'audit';
@@ -1814,9 +1988,33 @@ async function runCli(argv: string[]): Promise<number> {
   } else if (firstPos && (firstPos.endsWith('.sarif') || firstPos.endsWith('.sarif.json'))) {
     subcommand = 'ingest';
     args = positionals;
+  } else if (firstPos === 'idea') {
+    const ideaTopic = extractFlagValue(argv, '--idea') || positionals.slice(1).join(' ').trim();
+    if (!ideaTopic) {
+      console.error('Usage: shipcheck idea "<topic>" [--days 30] [--competitor <url>] [--fix-prompt]');
+      return 2;
+    }
+    subcommand = 'audit';
+    args = ['business', ideaTopic];
+    forcedIdeaTopic = ideaTopic;
   } else if (firstPos && knownSubcommands.has(firstPos)) {
     subcommand = firstPos;
     args = positionals.slice(1);
+  }
+
+  if (subcommand === 'hook') {
+    const action = (args[0] || 'status') as 'install' | 'uninstall' | 'status';
+    if (!['install', 'uninstall', 'status'].includes(action)) {
+      console.error('Usage: shipcheck hook <install|uninstall|status>');
+      return 2;
+    }
+    const res = managePrePushHook(process.cwd(), action);
+    if (!res.ok) {
+      console.error(res.message);
+      return 2;
+    }
+    console.log(res.message);
+    return 0;
   }
 
   if (subcommand === 'eval') {
@@ -1933,7 +2131,7 @@ async function runCli(argv: string[]): Promise<number> {
 
   if (subcommand === 'audit') {
     const domain = args[0];
-    const ideaFlag = extractFlagValue(argv, '--idea');
+    const ideaFlag = forcedIdeaTopic || extractFlagValue(argv, '--idea');
     const daysFlag = extractFlagValue(argv, '--days');
     const target = args[1] || (domain === 'business' && ideaFlag ? ideaFlag : undefined);
     if (!domain || !target) {
@@ -1963,7 +2161,7 @@ async function runCli(argv: string[]): Promise<number> {
       try {
         const competitorFlags = extractAllFlagValues(argv, '--competitor');
         const segmentFlag = extractFlagValue(argv, '--segment') as BusinessSegment | undefined;
-        const stageFlag = extractFlagValue(argv, '--stage') as BusinessStage | undefined;
+        const stageFlag = (forcedIdeaTopic ? 'idea' : extractFlagValue(argv, '--stage')) as BusinessStage | undefined;
         const parsedDays = daysFlag ? Number(daysFlag) : undefined;
         const lookbackDays = parsedDays && Number.isFinite(parsedDays) ? parsedDays : undefined;
 
