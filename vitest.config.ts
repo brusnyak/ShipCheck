@@ -9,6 +9,6 @@ export default defineConfig({
       'tests/integration/**/*.test.ts',
     ],
     exclude: ['tests/e2e/**', 'node_modules/**', 'dist/**'],
-    testTimeout: 15000,
+    testTimeout: 45000, // first Chromium launch under parallel load exceeds 15s
   },
 });
