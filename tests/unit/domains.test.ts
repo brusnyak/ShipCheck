@@ -7,6 +7,7 @@ import {
   runBusinessAudit,
 } from '../../backend/src/scanner/businessEngine.ts';
 import { composeCompleteLaunchAudit } from '../../backend/src/scanner/launchEngine.ts';
+import { gatherMarketSignals } from '../../backend/src/scanner/marketSignalEngine.ts';
 import type { AuditReport } from '../../shared/auditCore.ts';
 
 let fixtureServer: http.Server;
@@ -171,6 +172,146 @@ describe('Business Audit Engine (Phase 2)', () => {
 
     expect(report.verdict).toBe('needs_work');
     expect(report.findings.some((f) => f.ruleId === 'biz/pricing-choice-overload')).toBe(true);
+  });
+
+  it('gathers 30d+12m signals and emits HIGH warning when idea demand or paid precedent is missing', async () => {
+    const emptyFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          nbHits: 0,
+          hits: [],
+          total_count: 0,
+          items: [],
+          objects: [],
+          data: { children: [] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as unknown as typeof fetch;
+
+    const emptySignals = await gatherMarketSignals('ultra niche zero demand idea xyz', {
+      lookbackDays: 30,
+      useBrowserDiscovery: false,
+      fetchImpl: emptyFetch,
+    });
+    expect(emptySignals.sourcesSucceeded.length).toBeGreaterThanOrEqual(4);
+    expect(emptySignals.signals30d).toBe(0);
+
+    const parsed = parseBusinessOfferContent(
+      'stage: idea\nidea: ultra niche zero demand idea xyz\nbuyerInterviews: 6\nchannel: cold email\nlookbackDays: 30\n',
+      'idea.md'
+    );
+    const report = await runBusinessAudit({
+      ...parsed,
+      marketSignalFetch: emptyFetch,
+    });
+
+    expect(report.verdict).toBe('needs_work');
+    const weakDemand = report.findings.find((f) => f.ruleId === 'biz/weak-internet-demand');
+    const noPrecedent = report.findings.find((f) => f.ruleId === 'biz/no-paid-precedent');
+    expect(weakDemand?.severity).toBe('high');
+    expect(weakDemand?.blocker).toBe(false);
+    expect(noPrecedent?.severity).toBe('high');
+    expect(noPrecedent?.blocker).toBe(false);
+  });
+
+  it('marks stage=idea READY when 30d demand signals, pain intent, paid incumbent, and buyer proof pass', async () => {
+    const activeFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('hn.algolia.com')) {
+        return new Response(
+          JSON.stringify({
+            nbHits: 4,
+            hits: [
+              {
+                objectID: '123',
+                title: 'Looking for an alternative to manual invoice chasing tools (pain)',
+                url: `${baseUrl}/competitor`,
+                points: 42,
+                num_comments: 18,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('api.github.com')) {
+        return new Response(
+          JSON.stringify({
+            total_count: 6,
+            items: [
+              {
+                full_name: 'acme/invoice-tool',
+                html_url: 'https://github.com/acme/invoice-tool',
+                stargazers_count: 180,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('registry.npmjs.org')) {
+        return new Response(JSON.stringify({ total: 2, objects: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('reddit.com')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              children: [
+                {
+                  data: {
+                    title: 'Struggling with overdue freelance invoices — recommend tool?',
+                    permalink: '/r/freelance/comments/abc',
+                    score: 25,
+                    num_comments: 9,
+                  },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('<rss><channel></channel></rss>', {
+        status: 200,
+        headers: { 'Content-Type': 'application/xml' },
+      });
+    }) as unknown as typeof fetch;
+
+    const report = await runBusinessAudit({
+      targetLabel: 'Invoice Reminder Idea',
+      stage: 'idea',
+      ideaQuery: 'invoice reminder alternative',
+      competitorUrls: [`${baseUrl}/competitor`],
+      allowLocalScans: true,
+      demand: { buyerInterviewsCount: 7 },
+      acquisition: { primaryChannel: 'Reddit & Freelance SEO' },
+      marketSignalFetch: activeFetch,
+    });
+
+    expect(report.verdict).toBe('ready');
+    expect(report.checks.find((c) => c.id === 'biz/market-demand-30d')?.status).toBe('passed');
+    expect(report.checks.find((c) => c.id === 'biz/unit-economics')?.status).toBe('not_applicable');
+  });
+
+  it('marks stage=idea UNVERIFIED if live market signal lookups fail offline', async () => {
+    const failingFetch = (async () => {
+      throw new Error('network unreachable');
+    }) as unknown as typeof fetch;
+
+    const report = await runBusinessAudit({
+      targetLabel: 'Offline Idea Check',
+      stage: 'idea',
+      ideaQuery: 'invoice reminder',
+      demand: { buyerInterviewsCount: 5 },
+      acquisition: { primaryChannel: 'Search' },
+      marketSignalFetch: failingFetch,
+    });
+
+    expect(report.verdict).toBe('unverified');
+    expect(report.checks.find((c) => c.id === 'biz/market-demand-30d')?.status).toBe('unassessed');
   });
 });
 

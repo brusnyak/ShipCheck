@@ -75,9 +75,10 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
 
   // Business Audit inputs
   const [bizTargetLabel, setBizTargetLabel] = useState('');
+  const [bizIdeaQuery, setBizIdeaQuery] = useState('');
   const [bizOfferUrl, setBizOfferUrl] = useState('');
   const [bizSegment, setBizSegment] = useState<'smb' | 'mid_market' | 'enterprise'>('smb');
-  const [bizStage, setBizStage] = useState<'launched' | 'prelaunch'>('launched');
+  const [bizStage, setBizStage] = useState<'launched' | 'prelaunch' | 'idea'>('launched');
   const [bizGrossMarginPct, setBizGrossMarginPct] = useState('');
   const [bizLtvUsd, setBizLtvUsd] = useState('');
   const [bizCacUsd, setBizCacUsd] = useState('');
@@ -228,7 +229,10 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
     const conv = numOrUndef(bizConversionPct);
 
     return {
-      targetLabel: bizTargetLabel.trim() || bizOfferUrl.trim() || 'commercial-offer',
+      targetLabel: bizTargetLabel.trim() || bizIdeaQuery.trim() || bizOfferUrl.trim() || 'commercial-offer',
+      ...(bizStage === 'idea' && (bizIdeaQuery.trim() || bizTargetLabel.trim())
+        ? { ideaQuery: (bizIdeaQuery.trim() || bizTargetLabel.trim()) }
+        : {}),
       ...(bizOfferUrl.trim() ? { offerUrl: bizOfferUrl.trim() } : {}),
       segment: bizSegment,
       stage: bizStage,
@@ -262,10 +266,11 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
     };
   };
 
-  const loadBusinessPreset = (preset: 'ai_pitch' | 'validated') => {
+  const loadBusinessPreset = (preset: 'ai_pitch' | 'validated' | 'idea_probe') => {
     setErrorMsg(null);
     if (preset === 'ai_pitch') {
       setBizTargetLabel('unvalidated-ai-pitch.md');
+      setBizIdeaQuery('');
       setBizOfferUrl('');
       setBizSegment('smb');
       setBizStage('launched');
@@ -278,8 +283,24 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
       setBizPrimaryChannel('');
       setBizConversionPct('');
       setBizCompetitorUrls('');
+    } else if (preset === 'idea_probe') {
+      setBizTargetLabel('Playwright Website QA & Broken Media Monitor');
+      setBizIdeaQuery('playwright broken link api website monitoring');
+      setBizOfferUrl('');
+      setBizSegment('smb');
+      setBizStage('idea');
+      setBizGrossMarginPct('');
+      setBizLtvUsd('');
+      setBizCacUsd('');
+      setBizPaybackMonths('');
+      setBizPaidCustomers('');
+      setBizBuyerInterviews('6');
+      setBizPrimaryChannel('GitHub & Developer CLI');
+      setBizConversionPct('');
+      setBizCompetitorUrls('');
     } else {
       setBizTargetLabel('Validated B2B SaaS Offer');
+      setBizIdeaQuery('');
       setBizOfferUrl('');
       setBizSegment('smb');
       setBizStage('launched');
@@ -744,6 +765,13 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    onClick={() => loadBusinessPreset('idea_probe')}
+                    className="px-2.5 py-1 rounded border border-zinc-300 dark:border-zinc-700 text-[11px] font-medium text-amber-700 dark:text-amber-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  >
+                    Load Idea Demand Probe
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => loadBusinessPreset('ai_pitch')}
                     className="px-2.5 py-1 rounded border border-zinc-300 dark:border-zinc-700 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                   >
@@ -761,25 +789,38 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <label className="space-y-1">
-                  <span className="text-zinc-600 dark:text-zinc-400">Product / Offer Label</span>
+                  <span className="text-zinc-600 dark:text-zinc-400">Product / Idea Label</span>
                   <input
                     type="text"
                     value={bizTargetLabel}
                     onChange={(e) => setBizTargetLabel(e.target.value)}
-                    placeholder="My SaaS Offer"
+                    placeholder="My SaaS Offer or Pre-Build Idea"
                     className="w-full h-9 px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono text-xs"
                   />
                 </label>
-                <label className="space-y-1">
-                  <span className="text-zinc-600 dark:text-zinc-400">Live Pricing / Offer URL (optional)</span>
-                  <input
-                    type="text"
-                    value={bizOfferUrl}
-                    onChange={(e) => setBizOfferUrl(e.target.value)}
-                    placeholder="https://your-app.com/pricing"
-                    className="w-full h-9 px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono text-xs"
-                  />
-                </label>
+                {bizStage === 'idea' ? (
+                  <label className="space-y-1">
+                    <span className="text-zinc-600 dark:text-zinc-400">Live Internet Search Topic (30d + 12m)</span>
+                    <input
+                      type="text"
+                      value={bizIdeaQuery}
+                      onChange={(e) => setBizIdeaQuery(e.target.value)}
+                      placeholder="e.g. ai invoice reminder freelancer pain"
+                      className="w-full h-9 px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono text-xs"
+                    />
+                  </label>
+                ) : (
+                  <label className="space-y-1">
+                    <span className="text-zinc-600 dark:text-zinc-400">Live Pricing / Offer URL (optional)</span>
+                    <input
+                      type="text"
+                      value={bizOfferUrl}
+                      onChange={(e) => setBizOfferUrl(e.target.value)}
+                      placeholder="https://your-app.com/pricing"
+                      className="w-full h-9 px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono text-xs"
+                    />
+                  </label>
+                )}
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
@@ -787,11 +828,12 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
                   <span className="text-zinc-600 dark:text-zinc-400">Stage</span>
                   <select
                     value={bizStage}
-                    onChange={(e) => setBizStage(e.target.value as 'launched' | 'prelaunch')}
+                    onChange={(e) => setBizStage(e.target.value as 'launched' | 'prelaunch' | 'idea')}
                     className="w-full h-9 px-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 text-xs"
                   >
                     <option value="launched">Launched SaaS</option>
                     <option value="prelaunch">Pre-Launch Offer / CRO</option>
+                    <option value="idea">Pre-Build Idea Demand</option>
                   </select>
                 </label>
                 <label className="space-y-1">

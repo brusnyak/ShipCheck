@@ -35,7 +35,33 @@ export class PrismaStore implements ShipCheckStore {
   private initPromise: Promise<void> | null = null;
 
   constructor(options: { seedOnEmpty?: boolean } = {}) {
-    this.prisma = new PrismaClient();
+    let client: PrismaClient;
+    try {
+      client = new PrismaClient();
+    } catch {
+      console.warn('[AI Studio] Database not connected — using mock PrismaClient');
+      const noOp = {
+        findMany: async () => [],
+        findFirst: async () => null,
+        findUnique: async () => null,
+        count: async () => 0,
+        create: async (d: { data?: Record<string, unknown> }) => d?.data ?? {},
+        createMany: async () => ({ count: 0 }),
+        update: async (d: { data?: Record<string, unknown> }) => d?.data ?? {},
+        updateMany: async () => ({ count: 0 }),
+        delete: async () => ({}),
+        deleteMany: async () => ({ count: 0 }),
+      };
+      client = new Proxy(
+        {
+          $transaction: async (arg: unknown) => (typeof arg === 'function' ? arg(client) : []),
+        },
+        {
+          get: (target, prop) => (prop in target ? target[prop as keyof typeof target] : noOp),
+        }
+      ) as unknown as PrismaClient;
+    }
+    this.prisma = client;
     if (options.seedOnEmpty) {
       this.initPromise = this.seedIfEmpty().catch((err) => {
         console.error('Prisma initial seed error:', err);

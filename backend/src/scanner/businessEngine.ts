@@ -17,9 +17,11 @@ import {
 } from '../../../shared/policyBenchmarks.ts';
 import { sanitizeAuthHeaders } from '../security/headers.ts';
 import { normalizeAndValidateUrl } from '../security/ssrf.ts';
+import { resolveChromiumExecutablePath } from './browserResolver.ts';
+import { gatherMarketSignals, type MarketSignalResult } from './marketSignalEngine.ts';
 
 export type BusinessSegment = 'smb' | 'mid_market' | 'enterprise';
-export type BusinessStage = 'launched' | 'prelaunch';
+export type BusinessStage = 'launched' | 'prelaunch' | 'idea';
 
 export interface BusinessEconomicsInput {
   priceMonthlyUsd?: number;
@@ -56,6 +58,8 @@ export interface BusinessAcquisitionInput {
 
 export interface BusinessAuditInput {
   targetLabel: string;
+  ideaQuery?: string;
+  lookbackDays?: number;
   offerUrl?: string;
   offerText?: string;
   stage?: BusinessStage;
@@ -68,6 +72,7 @@ export interface BusinessAuditInput {
   allowLocalScans?: boolean;
   authHeaders?: Record<string, string>;
   benchmarks?: TunablePolicyBenchmarks;
+  marketSignalFetch?: typeof fetch;
 }
 
 interface LiveOfferInspection {
@@ -83,6 +88,12 @@ interface LiveOfferInspection {
   hasTrustMicrocopy: boolean;
   hasLegalTrustLinks: boolean;
   hasSocialProof: boolean;
+  hasJsonLd: boolean;
+  hasAnalytics: boolean;
+  analyticsProviders: string[];
+  hasRobotsTxt: boolean;
+  hasSitemapXml: boolean;
+  hasLlmsTxt: boolean;
   htmlHash: string;
 }
 
@@ -148,9 +159,11 @@ async function fetchRenderedOfferSnapshot(
   let browser;
   try {
     const remoteWs = process.env.BROWSER_WS_ENDPOINT?.trim();
+    const executablePath = resolveChromiumExecutablePath();
     browser = remoteWs
       ? await chromium.connectOverCDP(remoteWs).catch(() => chromium.connect(remoteWs))
       : await chromium.launch({
+          ...(executablePath ? { executablePath } : {}),
           headless: true,
           args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
         });
@@ -281,6 +294,50 @@ async function inspectLiveOfferPage(
       lowerBody
     );
 
+  const hasJsonLd = $('script[type="application/ld+json"]').length > 0;
+  const analyticsChecks: Array<[string, RegExp]> = [
+    ['PostHog', /posthog/i],
+    ['GA4/GTM', /googletagmanager|gtag\(/i],
+    ['Plausible', /plausible\.io/i],
+    ['Mixpanel', /mixpanel/i],
+    ['Vercel Analytics', /_vercel\/insights|va\(['"]/i],
+    ['Sentry', /sentry(?:\.io|Browser|_dsn)/i],
+  ];
+  const analyticsProviders = analyticsChecks
+    .filter(([, re]) => re.test(snap.html))
+    .map(([name]) => name);
+  const hasAnalytics = analyticsProviders.length > 0;
+
+  const probeOriginFile = async (originUrl: string, suffixPath: string): Promise<boolean> => {
+    try {
+      const target = new URL(suffixPath, originUrl).toString();
+      await normalizeAndValidateUrl(target, { allowLocalScans });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      try {
+        const res = await fetch(target, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: { 'User-Agent': 'ShipCheck-BusinessAudit/1.0' },
+        });
+        const body = res.status >= 200 && res.status < 300 ? (await res.text()).trim() : '';
+        return res.status >= 200 && res.status < 300 && body.length > 0;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return false;
+    }
+  };
+
+  const offerOrigin = new URL(snap.url).origin;
+  const [hasRobotsTxt, hasSitemapXml, hasLlmsTxt] = await Promise.all([
+    probeOriginFile(offerOrigin, '/robots.txt'),
+    probeOriginFile(offerOrigin, '/sitemap.xml'),
+    probeOriginFile(offerOrigin, '/llms.txt'),
+  ]);
+
   return {
     url: snap.url,
     status: snap.status,
@@ -294,6 +351,12 @@ async function inspectLiveOfferPage(
     hasTrustMicrocopy,
     hasLegalTrustLinks,
     hasSocialProof,
+    hasJsonLd,
+    hasAnalytics,
+    analyticsProviders,
+    hasRobotsTxt,
+    hasSitemapXml,
+    hasLlmsTxt,
     htmlHash: sha256Short(snap.html),
   };
 }
@@ -339,42 +402,51 @@ export function parseBusinessOfferContent(
   };
 
   const offerUrl = pickStr(/(?:offer_?url|url|website)\s*:\s*(https?:\/\/\S+)/i);
-  const stageRaw = pickStr(/stage\s*:\s*(launched|prelaunch|pre-launch)/i)?.toLowerCase();
+  const ideaQuery = pickStr(/(?:idea_?query|idea|problem|topic)\s*:\s*(.+)/i);
+  const lookbackDays = pickNum(/(?:lookback_?days|days)\s*:\s*(\d+)/i);
+  const stageRaw = pickStr(/stage\s*:\s*(launched|prelaunch|pre-launch|idea|pre-build|prebuild)/i)?.toLowerCase();
   const stage: BusinessStage | undefined =
-    stageRaw === 'pre-launch' || stageRaw === 'prelaunch'
-      ? 'prelaunch'
-      : stageRaw === 'launched'
-        ? 'launched'
-        : undefined;
+    stageRaw === 'idea' || stageRaw === 'pre-build' || stageRaw === 'prebuild'
+      ? 'idea'
+      : stageRaw === 'pre-launch' || stageRaw === 'prelaunch'
+        ? 'prelaunch'
+        : stageRaw === 'launched'
+          ? 'launched'
+          : undefined;
   const segmentRaw = pickStr(/segment\s*:\s*(smb|mid_market|enterprise)/i)?.toLowerCase() as
     | BusinessSegment
     | undefined;
 
-  const priceMonthlyUsd = pickNum(/price(?:_monthly_usd)?\s*:\s*\$?([\d,.]+)/i);
-  const cogsMonthlyUsd = pickNum(/cogs(?:_monthly_usd)?\s*:\s*\$?([\d,.]+)/i);
-  const grossMarginPct = pickNum(/gross_?margin(?:_pct)?\s*:\s*([\d,.]+)%?/i);
-  const ltvUsd = pickNum(/ltv(?:_usd)?\s*:\s*\$?([\d,.]+)/i);
-  const cacUsd = pickNum(/cac(?:_usd)?\s*:\s*\$?([\d,.]+)/i);
-  const paybackMonths = pickNum(/payback(?:_months)?\s*:\s*([\d,.]+)/i);
-  const monthlyChurnPct = pickNum(/(?:monthly_)?churn(?:_pct)?\s*:\s*([\d,.]+)%?/i);
-  const nrrPct = pickNum(/nrr(?:_pct)?\s*:\s*([\d,.]+)%?/i);
+  const priceMonthlyUsd = pickNum(/price(?:_?monthly(?:_?usd)?)?\s*:\s*\$?([\d,.]+)/i);
+  const cogsMonthlyUsd = pickNum(/cogs(?:_?monthly(?:_?usd)?)?\s*:\s*\$?([\d,.]+)/i);
+  const grossMarginPct = pickNum(/gross_?margin(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
+  const ltvUsd = pickNum(/ltv(?:_?usd)?\s*:\s*\$?([\d,.]+)/i);
+  const cacUsd = pickNum(/cac(?:_?usd)?\s*:\s*\$?([\d,.]+)/i);
+  const paybackMonths = pickNum(/payback(?:_?months)?\s*:\s*([\d,.]+)/i);
+  const monthlyChurnPct = pickNum(/(?:monthly_?)?churn(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
+  const nrrPct = pickNum(/nrr(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
 
-  const paidCommitmentsCount = pickNum(/paid_?commitments\s*:\s*(\d+)/i);
-  const activePayingCustomers = pickNum(/(?:paying_?customers|active_customers)\s*:\s*(\d+)/i);
-  const buyerInterviewsCount = pickNum(/(?:buyer_?interviews|interviews)\s*:\s*(\d+)/i);
-  const waitlistSignupsCount = pickNum(/waitlist(?:_signups)?\s*:\s*(\d+)/i);
+  const paidCommitmentsCount = pickNum(/paid_?commitments(?:_?count)?\s*:\s*(\d+)/i);
+  const activePayingCustomers = pickNum(/(?:active_?)?(?:paying_?customers|customers)\s*:\s*(\d+)/i);
+  const buyerInterviewsCount = pickNum(/(?:buyer_?)?interviews(?:_?count)?\s*:\s*(\d+)/i);
+  const waitlistSignupsCount = pickNum(/waitlist(?:_?signups(?:_?count)?)?\s*:\s*(\d+)/i);
 
-  const primaryChannel = pickStr(/(?:primary_?channel|acquisition_?channel)\s*:\s*(.+)/i);
-  const conversionRatePct = pickNum(/conversion_?rate(?:_pct)?\s*:\s*([\d,.]+)%?/i);
+  const primaryChannel = pickStr(/(?:primary_?channel|acquisition_?channel|channel)\s*:\s*(.+)/i);
+  const conversionRatePct = pickNum(/(?:landing_?)?conversion(?:_?rate)?(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
   const monthlyVisitors = pickNum(/monthly_?visitors\s*:\s*([\d,.]+)/i);
 
   const competitorUrls: string[] = [];
-  for (const match of trimmed.matchAll(/competitor(?:_url)?\s*:\s*(https?:\/\/\S+)/gi)) {
-    if (match[1]) competitorUrls.push(match[1].trim());
+  for (const lineMatch of trimmed.matchAll(/competitor(?:_?urls?)?\s*:\s*([^\n]+)/gi)) {
+    const rawList = lineMatch[1] || '';
+    for (const urlMatch of rawList.matchAll(/https?:\/\/[^\s,]+/gi)) {
+      competitorUrls.push(urlMatch[0].trim());
+    }
   }
 
   return {
     targetLabel,
+    ideaQuery,
+    lookbackDays,
     offerUrl,
     offerText: trimmed,
     stage,
@@ -456,6 +528,104 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
     });
   }
 
+  // 0. Pre-Build Idea Demand Signal Probe (Live Internet Evidence: HN, GitHub, npm, Reddit, Google, Browser)
+  let marketSignals: MarketSignalResult | null = null;
+  if (stage === 'idea' || Boolean(input.ideaQuery?.trim())) {
+    const query = input.ideaQuery?.trim() || input.targetLabel;
+    marketSignals = await gatherMarketSignals(query, {
+      lookbackDays: input.lookbackDays ?? 30,
+      allowLocalScans,
+      useBrowserDiscovery: !input.marketSignalFetch,
+      fetchImpl: input.marketSignalFetch,
+    });
+    for (const lim of marketSignals.limitations) {
+      limitations.push(lim);
+    }
+
+    if (marketSignals.sourcesSucceeded.length === 0) {
+      checks.push({
+        id: 'biz/market-demand-30d',
+        title: `Live internet demand probe (last ${marketSignals.lookbackDays}d + 12m)`,
+        domain: 'business',
+        required: true,
+        status: 'unassessed',
+        evidenceIds: [],
+        reason: 'Live demand sources (HN, GitHub, Reddit, Google, npm) were unreachable.',
+      });
+    } else {
+      const evMarketId = 'ev_biz_market_30d';
+      const signalEvidenceIds = [evMarketId];
+      evidence.push({
+        id: evMarketId,
+        kind: 'observation',
+        source: 'shipcheck-market-signal-engine',
+        capturedAt: marketSignals.capturedAt,
+        locator: marketSignals.topMatches[0]?.url || marketSignals.query,
+        excerpt: `Query="${marketSignals.query}" | ${marketSignals.lookbackDays}d=${marketSignals.signals30d} hits, 12m=${marketSignals.signals365d} hits, painHits=${marketSignals.highIntentPainHits}, ossRepos=${marketSignals.openSourceRepoCount} (top ${marketSignals.topRepoStars}★) | sources=${marketSignals.sourcesSucceeded.join(',')}`,
+        confidence: 'high',
+      });
+
+      marketSignals.topMatches.slice(0, 3).forEach((m, idx) => {
+        const evId = `ev_biz_signal_${idx + 1}`;
+        signalEvidenceIds.push(evId);
+        evidence.push({
+          id: evId,
+          kind: 'observation',
+          source: `market-${m.source}`,
+          capturedAt: m.publishedAt || marketSignals!.capturedAt,
+          locator: m.url,
+          excerpt: m.title.slice(0, 180),
+          confidence: 'medium',
+        });
+      });
+
+      if (marketSignals.signals30d === 0 && marketSignals.signals365d < 3) {
+        rawFindings.push({
+          id: 'f_biz_weak_internet_demand',
+          ruleId: 'biz/weak-internet-demand',
+          domain: 'business',
+          title: `Sparse internet demand signals for "${marketSignals.query}" (${marketSignals.signals30d} in last ${marketSignals.lookbackDays}d, ${marketSignals.signals365d} in 12m)`,
+          description:
+            'Queried live public forums, code ecosystems, and search feeds with minimal recent pain or workaround activity detected.',
+          severity: 'high',
+          confidence: 'medium',
+          blocker: false,
+          evidenceIds: signalEvidenceIds,
+          remediation:
+            'Narrow the target pain query, verify exact buyer search language, or run 5+ discovery interviews before writing code.',
+          verificationCriteria: [
+            'Observe active recurring pain threads or buyer commitments before building.',
+          ],
+        });
+      } else if (marketSignals.highIntentPainHits === 0 && marketSignals.signals30d > 0) {
+        rawFindings.push({
+          id: 'f_biz_low_pain_density',
+          ruleId: 'biz/low-pain-signal-density',
+          domain: 'business',
+          title: `Discussion volume exists (${marketSignals.signals30d} hits in ${marketSignals.lookbackDays}d) without clear switching/pain complaints`,
+          description:
+            'Recent hits discuss the topic generally, without explicit "alternative to / looking for / broken / worth paying" buyer pain triggers.',
+          severity: 'medium',
+          confidence: 'medium',
+          blocker: false,
+          evidenceIds: signalEvidenceIds,
+          remediation:
+            'Confirm whether existing users consider this an urgent paid problem rather than a casual nice-to-have.',
+          verificationCriteria: ['Document concrete pain quotes or switching triggers from 5+ buyers.'],
+        });
+      }
+
+      checks.push({
+        id: 'biz/market-demand-30d',
+        title: `Live internet demand probe (last ${marketSignals.lookbackDays}d + 12m)`,
+        domain: 'business',
+        required: true,
+        status: 'passed',
+        evidenceIds: signalEvidenceIds,
+      });
+    }
+  }
+
   // 1. Live Offer URL Inspection (Pricing clarity, CTA, trust signals)
   let liveOffer: LiveOfferInspection | null = null;
   let liveOfferError: string | null = null;
@@ -469,7 +639,7 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
         capturedAt: new Date().toISOString(),
         locator: liveOffer.url,
         artifactHash: liveOffer.htmlHash,
-        excerpt: `HTTP ${liveOffer.status} (${liveOffer.renderedVia}) | H1="${liveOffer.h1Text.slice(0, 80)}" | ${liveOffer.priceMentions.length} price mentions (~${liveOffer.estimatedTierCount} tiers)${liveOffer.hasBillingToggle ? ' | billing toggle' : ''}${liveOffer.hasLegalTrustLinks ? ' | legal links' : ''}`,
+        excerpt: `HTTP ${liveOffer.status} (${liveOffer.renderedVia}) | H1="${liveOffer.h1Text.slice(0, 80)}" | ${liveOffer.priceMentions.length} price mentions (~${liveOffer.estimatedTierCount} tiers)${liveOffer.hasBillingToggle ? ' | billing toggle' : ''}${liveOffer.hasLegalTrustLinks ? ' | legal links' : ''} | GEO=[robots:${liveOffer.hasRobotsTxt},sitemap:${liveOffer.hasSitemapXml},llms:${liveOffer.hasLlmsTxt},jsonld:${liveOffer.hasJsonLd}] | telemetry=${liveOffer.analyticsProviders.join(',') || 'none'}`,
         confidence: 'high',
       });
       if (liveOffer.renderedVia === 'http' && !liveOffer.h1Text && liveOffer.priceMentions.length === 0) {
@@ -531,17 +701,29 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
     (ltvToCac !== undefined || econ.paybackMonths !== undefined);
 
   if (!hasUnitEconomics) {
-    checks.push({
-      id: 'biz/unit-economics',
-      title: 'Unit economics & capital efficiency',
-      domain: 'business',
-      required: true,
-      status: 'unassessed',
-      evidenceIds: [],
-      reason:
-        'Missing grossMarginPct and LTV/CAC or payback metrics. Provide actual unit economics inputs.',
-    });
-    limitations.push('Unit economics could not be verified due to missing COGS/margin, LTV, or CAC inputs.');
+    if (stage === 'idea') {
+      checks.push({
+        id: 'biz/unit-economics',
+        title: 'Unit economics & capital efficiency',
+        domain: 'business',
+        required: false,
+        status: 'not_applicable',
+        evidenceIds: [],
+        reason: 'Pre-build idea stage: unit economics marked optional prior to launch.',
+      });
+    } else {
+      checks.push({
+        id: 'biz/unit-economics',
+        title: 'Unit economics & capital efficiency',
+        domain: 'business',
+        required: true,
+        status: 'unassessed',
+        evidenceIds: [],
+        reason:
+          'Missing grossMarginPct and LTV/CAC or payback metrics. Provide actual unit economics inputs.',
+      });
+      limitations.push('Unit economics could not be verified due to missing COGS/margin, LTV, or CAC inputs.');
+    }
   } else {
     const evEconId = 'ev_biz_economics';
     evidence.push({
@@ -690,15 +872,27 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
       evidenceIds: [],
       reason: 'No buyer interviews, paid commitments, or purchase records provided.',
     });
-    checks.push({
-      id: 'biz/willingness-to-pay',
-      title: 'Demonstrated willingness to pay & offer clarity',
-      domain: 'business',
-      required: true,
-      status: 'unassessed',
-      evidenceIds: [],
-      reason: 'No customer payment or binding LOI evidence supplied.',
-    });
+    if (stage === 'idea') {
+      checks.push({
+        id: 'biz/willingness-to-pay',
+        title: 'Demonstrated willingness to pay & offer clarity',
+        domain: 'business',
+        required: false,
+        status: 'not_applicable',
+        evidenceIds: [],
+        reason: 'Pre-build idea stage checks buyer interviews/waitlist & paid market precedent instead of revenue.',
+      });
+    } else {
+      checks.push({
+        id: 'biz/willingness-to-pay',
+        title: 'Demonstrated willingness to pay & offer clarity',
+        domain: 'business',
+        required: true,
+        status: 'unassessed',
+        evidenceIds: [],
+        reason: 'No customer payment or binding LOI evidence supplied.',
+      });
+    }
     assumptions.push('Commercial demand and willingness to pay remain unverified without real buyer evidence.');
   } else {
     const evDemandId = 'ev_biz_demand';
@@ -714,7 +908,8 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
 
     const demandPassed =
       paidCount >= benchmarks.business.demandProof.minPaidCommitmentsOrCustomers ||
-      interviewsCount >= benchmarks.business.demandProof.minQualifiedInterviews;
+      interviewsCount >= benchmarks.business.demandProof.minQualifiedInterviews ||
+      (stage === 'idea' && waitlistCount >= 10);
 
     if (!demandPassed) {
       rawFindings.push({
@@ -745,7 +940,7 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
       reason: demandPassed ? undefined : 'Below minimum buyer interview / paid customer threshold.',
     });
 
-    // Willingness to pay strictly requires >= 1 paid commitment or paying customer
+    // Willingness to pay strictly requires >= 1 paid commitment or paying customer post-build
     if (paidCount >= benchmarks.business.demandProof.minPaidCommitmentsOrCustomers) {
       checks.push({
         id: 'biz/willingness-to-pay',
@@ -754,6 +949,16 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
         required: true,
         status: 'passed',
         evidenceIds: liveOffer ? [evDemandId, 'ev_live_offer'] : [evDemandId],
+      });
+    } else if (stage === 'idea') {
+      checks.push({
+        id: 'biz/willingness-to-pay',
+        title: 'Demonstrated willingness to pay & offer clarity',
+        domain: 'business',
+        required: false,
+        status: 'not_applicable',
+        evidenceIds: [],
+        reason: 'Pre-build idea stage: awaiting paid market precedent & discovery validation.',
       });
     } else if (stage === 'prelaunch') {
       rawFindings.push({
@@ -912,15 +1117,54 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
           verificationCriteria: ['Confirm offer page renders one clear <h1> heading above the fold.'],
         });
       }
+      if (!liveOffer.hasLlmsTxt || !liveOffer.hasJsonLd || !liveOffer.hasRobotsTxt || !liveOffer.hasSitemapXml) {
+        const missingGeo: string[] = [];
+        if (!liveOffer.hasRobotsTxt) missingGeo.push('/robots.txt');
+        if (!liveOffer.hasSitemapXml) missingGeo.push('/sitemap.xml');
+        if (!liveOffer.hasLlmsTxt) missingGeo.push('/llms.txt');
+        if (!liveOffer.hasJsonLd) missingGeo.push('JSON-LD schema');
+        rawFindings.push({
+          id: 'f_biz_missing_geo',
+          ruleId: 'biz/missing-geo-discovery',
+          domain: 'business',
+          title: `Missing search / AI discovery signals (${missingGeo.join(', ')})`,
+          description: `Live domain probe found missing discovery artifacts (${missingGeo.join(', ')}), limiting organic SEO and LLM citation visibility.`,
+          severity: 'info',
+          confidence: 'high',
+          blocker: false,
+          evidenceIds: ['ev_live_offer'],
+          remediation: 'Publish robots.txt, sitemap.xml, /llms.txt summary, and SoftwareApplication/Offer JSON-LD structured data.',
+          verificationCriteria: ['Confirm /robots.txt, /sitemap.xml, and /llms.txt return HTTP 200 with valid content.'],
+        });
+      }
+      if (!liveOffer.hasAnalytics) {
+        rawFindings.push({
+          id: 'f_biz_missing_analytics',
+          ruleId: 'biz/missing-conversion-analytics',
+          domain: 'business',
+          title: 'No conversion analytics or client error telemetry detected on offer page',
+          description: 'Did not detect standard product/funnel telemetry snippets (PostHog, GA4/GTM, Plausible, Mixpanel, Vercel Analytics, or Sentry) in rendered HTML.',
+          severity: 'info',
+          confidence: 'medium',
+          blocker: false,
+          evidenceIds: ['ev_live_offer'],
+          remediation: 'Instrument funnel conversion events and runtime error tracking before scaling paid acquisition.',
+          verificationCriteria: ['Verify funnel telemetry fires on pricing view and primary CTA click.'],
+        });
+      }
     }
   }
 
-  // 4. Competitor & Positioning Evidence (Real fetched URLs or documented competitors)
+  // 4. Competitor & Positioning Evidence (Real fetched URLs or auto-discovered commercial pages)
   const compEvidenceIds: string[] = [];
+  let paidCompetitorCount = 0;
   if (input.competitors && input.competitors.length > 0) {
     input.competitors.forEach((comp, idx) => {
       const evId = `ev_comp_input_${idx + 1}`;
       compEvidenceIds.push(evId);
+      if (comp.priceLabel && /[$€£]\s?\d+|paid|month|year/i.test(comp.priceLabel)) {
+        paidCompetitorCount += 1;
+      }
       evidence.push({
         id: evId,
         kind: 'user_input',
@@ -933,14 +1177,23 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
     });
   }
 
-  if (input.competitorUrls && input.competitorUrls.length > 0) {
-    const urls = input.competitorUrls.slice(0, 5);
-    for (let i = 0; i < urls.length; i += 1) {
-      const compUrl = urls[i];
+  const combinedCompUrls = Array.from(
+    new Set([
+      ...(input.competitorUrls ?? []),
+      ...(stage === 'idea' && marketSignals ? marketSignals.discoveredCommercialUrls : []),
+    ])
+  ).slice(0, 5);
+
+  if (combinedCompUrls.length > 0) {
+    for (let i = 0; i < combinedCompUrls.length; i += 1) {
+      const compUrl = combinedCompUrls[i];
       try {
         const compSnap = await inspectLiveOfferPage(compUrl, allowLocalScans);
         const evId = `ev_comp_live_${i + 1}`;
         compEvidenceIds.push(evId);
+        if (compSnap.priceMentions.length > 0 || compSnap.estimatedTierCount >= 2) {
+          paidCompetitorCount += 1;
+        }
         evidence.push({
           id: evId,
           kind: 'observation',
@@ -948,7 +1201,7 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
           capturedAt: new Date().toISOString(),
           locator: compSnap.url,
           artifactHash: compSnap.htmlHash,
-          excerpt: `HTTP ${compSnap.status} | "${compSnap.h1Text.slice(0, 60)}" | Prices: ${compSnap.priceMentions.slice(0, 4).join(', ') || 'none detected'}`,
+          excerpt: `HTTP ${compSnap.status} (${compSnap.renderedVia}) | "${compSnap.h1Text.slice(0, 60)}" | Prices: ${compSnap.priceMentions.slice(0, 4).join(', ') || 'none detected'}`,
           confidence: 'high',
         });
       } catch (err) {
@@ -956,6 +1209,29 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
           `Competitor URL probe failed (${compUrl}): ${err instanceof Error ? err.message : 'fetch error'}`
         );
       }
+    }
+  }
+
+  if (stage === 'idea' && marketSignals && marketSignals.sourcesSucceeded.length > 0 && paidCompetitorCount === 0) {
+    const fallbackEvId = compEvidenceIds[0] ?? 'ev_biz_market_30d';
+    rawFindings.push({
+      id: 'f_biz_no_paid_precedent',
+      ruleId: 'biz/no-paid-precedent',
+      domain: 'business',
+      title: 'No paid incumbent pricing observed for this problem space',
+      description: `Found ${marketSignals.openSourceRepoCount} open-source repo(s) and ${combinedCompUrls.length} probed candidate URL(s), with 0 confirmed paid pricing tiers.`,
+      severity: 'high',
+      confidence: 'medium',
+      blocker: false,
+      evidenceIds: [fallbackEvId],
+      remediation:
+        'Verify that buyers pay for a managed/hosted or workflow-integrated alternative instead of using free open-source tools before building.',
+      verificationCriteria: [
+        'Supply >= 1 live paid competitor pricing URL or >= 1 paid buyer commitment/LOI.',
+      ],
+    });
+    if (compEvidenceIds.length === 0) {
+      compEvidenceIds.push('ev_biz_market_30d');
     }
   }
 
@@ -982,9 +1258,11 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
 
   // 5. Acquisition Channel & Conversion Evidence
   const acq = input.acquisition;
+  const hasIdeaChannelOnly = stage === 'idea' && Boolean(acq?.primaryChannel?.trim());
   if (
     !acq?.primaryChannel ||
-    (acq.conversionRatePct === undefined &&
+    (!hasIdeaChannelOnly &&
+      acq.conversionRatePct === undefined &&
       acq.monthlyVisitors === undefined &&
       !acq.measurableCacEvidence)
   ) {
@@ -1006,7 +1284,7 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
       capturedAt: new Date().toISOString(),
       locator: acq.primaryChannel,
       excerpt: `Channel=${acq.primaryChannel}${acq.monthlyVisitors !== undefined ? `, Visitors/mo=${acq.monthlyVisitors}` : ''}${acq.conversionRatePct !== undefined ? `, Conv=${acq.conversionRatePct}%` : ''}`,
-      confidence: 'medium',
+      confidence: hasIdeaChannelOnly ? 'low' : 'medium',
     });
 
     const zeroConversion = acq.conversionRatePct !== undefined && acq.conversionRatePct <= 0;

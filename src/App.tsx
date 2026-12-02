@@ -8,6 +8,7 @@ import { ThemeProvider } from './context/ThemeContext';
 import { AccountPage } from './pages/AccountPage';
 import { AgentsPage } from './pages/AgentsPage';
 import { LandingPage } from './pages/LandingPage';
+import { LegalPage } from './pages/LegalPage';
 import { PricingPage } from './pages/PricingPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { ReportPage } from './pages/ReportPage';
@@ -47,6 +48,10 @@ function AppRoutes() {
           <AgentsPage />
         ) : path.startsWith('/pricing') ? (
           <PricingPage onNavigate={navigate} />
+        ) : path.startsWith('/privacy') ? (
+          <LegalPage doc="privacy" onNavigate={navigate} />
+        ) : path.startsWith('/terms') ? (
+          <LegalPage doc="terms" onNavigate={navigate} />
         ) : (
           <LandingPage onNavigate={navigate} />
         )}

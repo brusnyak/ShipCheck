@@ -55,6 +55,26 @@ export function Footer({ onNavigate }: FooterProps) {
             Account
           </button>
           <a
+            href="/privacy"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate('/privacy');
+            }}
+            className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap"
+          >
+            Privacy
+          </a>
+          <a
+            href="/terms"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate('/terms');
+            }}
+            className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap"
+          >
+            Terms
+          </a>
+          <a
             href="https://github.com/brusnyak/shipcheck"
             target="_blank"
             rel="noreferrer"

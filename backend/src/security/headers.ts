@@ -15,7 +15,7 @@ const FORBIDDEN_HEADER_NAMES = new Set([
 ]);
 
 export function sanitizeAuthHeaders(
-  raw: Record<string, unknown> | undefined | null
+  raw: unknown
 ): Record<string, string> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return undefined;

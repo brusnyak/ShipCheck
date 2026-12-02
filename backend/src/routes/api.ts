@@ -18,6 +18,7 @@ import {
   extractOrBuildAuditReport,
 } from '../scanner/auditReportBridge.ts';
 import {
+  auditMcpEndpoint,
   runAutomationAudit,
   type AutomationWorkflowSpec,
 } from '../scanner/automationEngine.ts';
@@ -55,6 +56,7 @@ const createAuditSchema = z.object({
   businessInput: z.record(z.string(), z.unknown()).optional(),
   competitorUrls: z.array(z.string().trim().max(512)).max(5).optional(),
   workflow: z.record(z.string(), z.unknown()).optional(),
+  mcpUrl: z.string().trim().max(512).optional(),
   executeDrills: z.boolean().optional(),
   domainReports: z.array(z.record(z.string(), z.unknown())).max(4).optional(),
   notApplicableDomains: z.array(z.enum(['development', 'website', 'business', 'automation'])).optional(),
@@ -928,13 +930,15 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
           },
           {
             name: 'shipcheck_audit_business',
-            description: 'Audit unit economics, demand proof, competitor pricing, and live Playwright-rendered landing/pricing page CRO.',
+            description: 'Audit pre-build internet demand (30d+12m), unit economics, demand proof, competitor pricing, and live Playwright-rendered landing/pricing page CRO.',
             inputSchema: {
               type: 'object',
               properties: {
-                target: { type: 'string', description: 'Offer label or URL' },
+                target: { type: 'string', description: 'Offer label, idea topic, or URL' },
                 offerUrl: { type: 'string', description: 'Live pricing/landing page URL to inspect' },
-                stage: { type: 'string', enum: ['launched', 'prelaunch'] },
+                stage: { type: 'string', enum: ['launched', 'prelaunch', 'idea'] },
+                ideaQuery: { type: 'string', description: 'Search topic for live 30d/12m demand signals when stage=idea' },
+                lookbackDays: { type: 'number', description: 'Recent internet signal lookback window in days (7-90, default 30)' },
                 segment: { type: 'string', enum: ['smb', 'mid_market', 'enterprise'] },
                 economics: { type: 'object', description: 'Unit economics: grossMarginPct, priceMonthlyUsd, cogsMonthlyUsd, ltvUsd, cacUsd, paybackMonths, monthlyChurnPct' },
                 demand: { type: 'object', description: 'Demand proof: paidCommitmentsCount, activePayingCustomers, buyerInterviewsCount, waitlistSignupsCount' },
@@ -946,15 +950,17 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
           },
           {
             name: 'shipcheck_audit_automation',
-            description: 'Verify agent/workflow tool permissions, HITL approval gates, cost/retry budgets, idempotency, kill switches, and optionally execute live failure drills.',
+            description: 'Verify agent/workflow tool permissions, HITL approval gates, cost/retry budgets, idempotency, kill switches, live controlled failure drills, or a live HTTP MCP server endpoint.',
             inputSchema: {
               type: 'object',
               properties: {
-                target: { type: 'string', description: 'Workflow or agent name' },
-                workflow: { type: 'object', description: 'AutomationWorkflowSpec manifest' },
+                target: { type: 'string', description: 'Workflow name or live MCP HTTP endpoint URL' },
+                workflow: { type: 'object', description: 'AutomationWorkflowSpec manifest (optional if mcpUrl provided)' },
+                mcpUrl: { type: 'string', description: 'Live HTTP MCP JSON-RPC 2.0 endpoint URL to probe (initialize + tools/list)' },
+                authHeaders: { type: 'object', description: 'Optional ephemeral auth headers for live MCP probe' },
                 executeDrills: { type: 'boolean', description: 'Execute live replay/503/kill-switch drills against workflow.drillTarget.baseUrl' },
               },
-              required: ['target', 'workflow'],
+              required: ['target'],
             },
           },
           {
@@ -1086,10 +1092,22 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
           const compUrls = Array.isArray(args.competitorUrls)
             ? args.competitorUrls.map(String).slice(0, 5)
             : undefined;
+          const stageValue =
+            args.stage === 'idea' ? 'idea' : args.stage === 'prelaunch' ? 'prelaunch' : 'launched';
+          const ideaQuery =
+            typeof args.ideaQuery === 'string' && args.ideaQuery.trim()
+              ? args.ideaQuery.trim()
+              : undefined;
+          const lookbackDays =
+            typeof args.lookbackDays === 'number' && Number.isFinite(args.lookbackDays)
+              ? args.lookbackDays
+              : undefined;
           const report = await runBusinessAudit({
             targetLabel: target,
+            ...(ideaQuery ? { ideaQuery } : {}),
+            ...(lookbackDays ? { lookbackDays } : {}),
             offerUrl,
-            stage: args.stage === 'prelaunch' ? 'prelaunch' : 'launched',
+            stage: stageValue,
             segment:
               args.segment === 'enterprise' || args.segment === 'mid_market' || args.segment === 'smb'
                 ? args.segment
@@ -1143,6 +1161,12 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
         if (toolName === 'shipcheck_audit_automation') {
           const target = String(args.target || '').trim();
           const workflow = (args.workflow || {}) as Partial<AutomationWorkflowSpec>;
+          const mcpUrl =
+            typeof args.mcpUrl === 'string' && args.mcpUrl.trim()
+              ? args.mcpUrl.trim()
+              : /^https?:\/\//i.test(target) && !args.workflow
+                ? target
+                : undefined;
           if (!target) {
             replyError(-32602, 'target is required');
             return;
@@ -1151,12 +1175,18 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
           if (workflow.drillTarget?.baseUrl) {
             await normalizeAndValidateUrl(workflow.drillTarget.baseUrl, { allowLocalScans });
           }
-          const report = await runAutomationAudit({
-            targetLabel: target,
-            workflow: { name: workflow.name || target, ...workflow },
-            executeDrills: Boolean(args.executeDrills),
-            allowLocalScans,
-          });
+          const report = mcpUrl
+            ? await auditMcpEndpoint(mcpUrl, {
+                targetLabel: target,
+                allowLocalScans,
+                authHeaders: sanitizeAuthHeaders(args.authHeaders),
+              })
+            : await runAutomationAudit({
+                targetLabel: target,
+                workflow: { name: workflow.name || target, ...workflow },
+                executeDrills: Boolean(args.executeDrills),
+                allowLocalScans,
+              });
           const persisted = auditReportToScanPersistence(report, target);
           const scan = await store.createScanRun({
             targetUrl: target,
@@ -1413,6 +1443,7 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
       businessInput,
       competitorUrls,
       workflow,
+      mcpUrl,
       executeDrills,
       domainReports,
       notApplicableDomains,
@@ -1514,27 +1545,39 @@ echo "Ask your agent: \\"Audit https://your-app.com with ShipCheck\\""
             authHeaders,
           });
         } else if (domain === 'automation') {
-          const rawSpec = (workflow ?? {}) as Partial<AutomationWorkflowSpec>;
-          const spec: AutomationWorkflowSpec = {
-            name: rawSpec.name || target,
-            version: rawSpec.version,
-            unattended: rawSpec.unattended,
-            permissions: rawSpec.permissions,
-            budgets: rawSpec.budgets,
-            idempotency: rawSpec.idempotency,
-            killSwitch: rawSpec.killSwitch,
-            monitoring: rawSpec.monitoring,
-            drillTarget: rawSpec.drillTarget,
-          };
-          if (spec.drillTarget?.baseUrl) {
-            await normalizeAndValidateUrl(spec.drillTarget.baseUrl, { allowLocalScans });
+          const candidateMcpUrl =
+            mcpUrl?.trim() || (!workflow && /^https?:\/\//i.test(target) ? target : undefined);
+          if (candidateMcpUrl) {
+            const validatedMcp = await normalizeAndValidateUrl(candidateMcpUrl, { allowLocalScans });
+            normalizedTargetLabel = validatedMcp.normalizedUrl;
+            report = await auditMcpEndpoint(validatedMcp.normalizedUrl, {
+              targetLabel: target,
+              allowLocalScans,
+              authHeaders,
+            });
+          } else {
+            const rawSpec = (workflow ?? {}) as Partial<AutomationWorkflowSpec>;
+            const spec: AutomationWorkflowSpec = {
+              name: rawSpec.name || target,
+              version: rawSpec.version,
+              unattended: rawSpec.unattended,
+              permissions: rawSpec.permissions,
+              budgets: rawSpec.budgets,
+              idempotency: rawSpec.idempotency,
+              killSwitch: rawSpec.killSwitch,
+              monitoring: rawSpec.monitoring,
+              drillTarget: rawSpec.drillTarget,
+            };
+            if (spec.drillTarget?.baseUrl) {
+              await normalizeAndValidateUrl(spec.drillTarget.baseUrl, { allowLocalScans });
+            }
+            report = await runAutomationAudit({
+              targetLabel: target,
+              workflow: spec,
+              executeDrills: Boolean(executeDrills),
+              allowLocalScans,
+            });
           }
-          report = await runAutomationAudit({
-            targetLabel: target,
-            workflow: spec,
-            executeDrills: Boolean(executeDrills),
-            allowLocalScans,
-          });
         } else {
           // Complete Launch Audit: merge passed domainReports + optionally execute website/business/automation targets
           const reports: AuditReport[] = Array.isArray(domainReports)

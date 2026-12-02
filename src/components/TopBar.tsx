@@ -60,7 +60,7 @@ export function TopBar({ currentPath, onNavigate }: TopBarProps) {
 
   return (
     <header className="sticky top-0 z-30 border-b border-zinc-200 dark:border-zinc-800/90 bg-zinc-50/90 dark:bg-zinc-950/90 backdrop-blur-md">
-      <div className="max-w-7xl mx-auto px-6 sm:px-10 h-18 flex items-center justify-between gap-8">
+      <div className="max-w-7xl mx-auto px-4 sm:px-10 h-16 sm:h-18 flex items-center justify-between gap-4 sm:gap-8">
         <a
           href="/"
           onClick={(e) => handleNavClick(e, '/')}
@@ -69,7 +69,7 @@ export function TopBar({ currentPath, onNavigate }: TopBarProps) {
           ShipCheck
         </a>
 
-        <nav className="flex items-center gap-6 text-sm font-medium">
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
           <a
             href="/"
             onClick={(e) => handleNavClick(e, '/')}
@@ -233,6 +233,56 @@ export function TopBar({ currentPath, onNavigate }: TopBarProps) {
           )}
         </div>
       </div>
+
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden border-t border-zinc-200/80 dark:border-zinc-800/80 px-4 py-2 flex items-center justify-between gap-3 text-xs font-medium overflow-x-auto"
+      >
+        <a
+          href="/"
+          onClick={(e) => handleNavClick(e, '/')}
+          className={`whitespace-nowrap shrink-0 transition-colors ${
+            currentPath === '/'
+              ? 'text-zinc-900 dark:text-zinc-50 font-semibold'
+              : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+          }`}
+        >
+          Scanner
+        </a>
+        <a
+          href="/projects"
+          onClick={(e) => handleNavClick(e, '/projects')}
+          className={`whitespace-nowrap shrink-0 transition-colors ${
+            currentPath.startsWith('/projects')
+              ? 'text-zinc-900 dark:text-zinc-50 font-semibold'
+              : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+          }`}
+        >
+          Projects
+        </a>
+        <a
+          href="/agents"
+          onClick={(e) => handleNavClick(e, '/agents')}
+          className={`whitespace-nowrap shrink-0 transition-colors ${
+            currentPath.startsWith('/agents')
+              ? 'text-zinc-900 dark:text-zinc-50 font-semibold'
+              : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+          }`}
+        >
+          Agents &amp; MCP
+        </a>
+        <a
+          href="/pricing"
+          onClick={(e) => handleNavClick(e, '/pricing')}
+          className={`whitespace-nowrap shrink-0 transition-colors ${
+            currentPath.startsWith('/pricing')
+              ? 'text-zinc-900 dark:text-zinc-50 font-semibold'
+              : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+          }`}
+        >
+          Pricing
+        </a>
+      </nav>
     </header>
   );
 }

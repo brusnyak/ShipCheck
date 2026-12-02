@@ -12,6 +12,7 @@ import {
   ScreenshotEvidence,
   WebVitalsSummary,
 } from '../types.ts';
+import { resolveChromiumExecutablePath } from './browserResolver.ts';
 import { auditSecurityHeaders, detectExposedClientSecrets, detectTechStack } from './checks.ts';
 import {
   inspectMediaCandidate,
@@ -90,8 +91,10 @@ export async function runPlaywrightAudit(
         browser = await chromium.connect(remoteWs);
       }
     } else {
+      const executablePath = resolveChromiumExecutablePath();
       browser = await chromium.launch({
         headless: true,
+        ...(executablePath ? { executablePath } : {}),
         args: [
           '--no-sandbox',
           '--disable-setuid-sandbox',
@@ -173,6 +176,7 @@ export async function runPlaywrightAudit(
     });
 
     const page = await context.newPage();
+    const scannerSuppressedUrls = new Set<string>();
 
     // Enforce SSRF validation in browser requests, keep auth headers strictly same-origin,
     // and bound media binary fetches with Range requests so memory stays low while testing real playback
@@ -182,6 +186,7 @@ export async function runPlaywrightAudit(
       const resourceType = req.resourceType();
 
       if (resourceType === 'font') {
+        scannerSuppressedUrls.add(reqUrl);
         return route.abort();
       }
 
@@ -189,6 +194,7 @@ export async function runPlaywrightAudit(
         try {
           await normalizeAndValidateUrl(reqUrl, { allowLocalScans: options.allowLocalScans });
         } catch {
+          scannerSuppressedUrls.add(reqUrl);
           return route.abort();
         }
       }
@@ -248,6 +254,7 @@ export async function runPlaywrightAudit(
 
       const pageErrors: string[] = [];
       const consoleErrors: string[] = [];
+      const failedRequests: Array<{ url: string; errorText: string }> = [];
       const failedResponses: Array<{ url: string; status: number; resourceType: string }> = [];
       const seenResponseUrls = new Set<string>();
 
@@ -258,6 +265,9 @@ export async function runPlaywrightAudit(
         if (msg.type() === 'error') {
           consoleErrors.push(msg.text());
         }
+      };
+      const onRequestFailed = (req: { url: () => string; failure: () => { errorText: string } | null }) => {
+        failedRequests.push({ url: req.url(), errorText: req.failure()?.errorText || '' });
       };
       const onResponse = (res: {
         url: () => string;
@@ -295,6 +305,7 @@ export async function runPlaywrightAudit(
 
       page.on('pageerror', onPageError);
       page.on('console', onConsole);
+      page.on('requestfailed', onRequestFailed);
       page.on('response', onResponse);
 
       try {
@@ -391,7 +402,31 @@ export async function runPlaywrightAudit(
           });
         }
 
+        const errFailedRequests = failedRequests.filter((r) => r.errorText === 'net::ERR_FAILED');
+        const nonFontOrSameOriginFailed = errFailedRequests.some(({ url }) => {
+          if (scannerSuppressedUrls.has(url)) return false;
+          try {
+            const parsed = new URL(url);
+            if (
+              parsed.hostname === 'fonts.googleapis.com' ||
+              parsed.hostname === 'fonts.gstatic.com'
+            ) {
+              return false;
+            }
+          } catch {
+            // keep non-URL entries
+          }
+          return true;
+        });
+
         for (const msg of consoleErrors) {
+          if (
+            msg.trim() === 'Failed to load resource: net::ERR_FAILED' &&
+            errFailedRequests.length > 0 &&
+            !nonFontOrSameOriginFailed
+          ) {
+            continue;
+          }
           consoleIssuesCount += 1;
           addIssue({
             category: IssueCategory.CONSOLE,
@@ -973,6 +1008,7 @@ export async function runPlaywrightAudit(
       } finally {
         page.off('pageerror', onPageError);
         page.off('console', onConsole);
+        page.off('requestfailed', onRequestFailed);
         page.off('response', onResponse);
       }
     }

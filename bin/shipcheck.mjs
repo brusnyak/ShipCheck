@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
 // scripts/shipcheck-code.ts
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto5 from "node:crypto";
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs4 from "node:fs";
+import net2 from "node:net";
+import path4 from "node:path";
 
 // shared/auditCore.ts
 var AUDIT_SCHEMA_VERSION = "1.0.0";
@@ -336,6 +337,8 @@ function buildWebsiteAuditReport(params) {
 
 // backend/src/scanner/automationEngine.ts
 import crypto2 from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 // shared/policyBenchmarks.ts
 var DEFAULT_POLICY_BENCHMARKS = {
@@ -407,6 +410,54 @@ var DEFAULT_POLICY_BENCHMARKS = {
     citation: "OWASP ASVS & SARIF 2.1.0 release gating: zero unmasked secrets/critical sinks and verified native typecheck + test execution."
   }
 };
+
+// backend/src/security/headers.ts
+var FORBIDDEN_HEADER_NAMES = /* @__PURE__ */ new Set([
+  "host",
+  "content-length",
+  "connection",
+  "transfer-encoding",
+  "keep-alive",
+  "upgrade",
+  "te",
+  "trailer",
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-real-ip"
+]);
+function sanitizeAuthHeaders(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return void 0;
+  }
+  const sanitized = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    if (count >= 8) break;
+    const key = String(rawKey || "").trim();
+    if (!key || key.length > 100 || !/^[A-Za-z0-9-]+$/.test(key)) {
+      continue;
+    }
+    if (FORBIDDEN_HEADER_NAMES.has(key.toLowerCase())) {
+      continue;
+    }
+    if (typeof rawVal !== "string") {
+      continue;
+    }
+    const val = rawVal.replace(/[\r\n]+/g, " ").trim();
+    if (!val || val.length > 4096) {
+      continue;
+    }
+    sanitized[key] = val;
+    count += 1;
+  }
+  return count > 0 ? sanitized : void 0;
+}
+function listHeaderNames(headers) {
+  if (!headers) return [];
+  return Object.keys(headers);
+}
 
 // backend/src/security/ssrf.ts
 import dns from "node:dns/promises";
@@ -1047,73 +1098,1320 @@ async function runAutomationAudit(options) {
     completedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
+var HIGH_RISK_MCP_TOOL_REGEX = /(?:shell|bash|exec|eval|cmd|terminal|sql|drop|delete|remove|refund|charge|transfer|payout|deploy|publish|trigger|write|update|create|send_email)/i;
+var CRITICAL_UNAUTH_MCP_TOOL_REGEX = /(?:shell|bash|exec|eval|cmd|terminal|drop|delete_db|transfer|payout)/i;
+async function auditMcpEndpoint(rawUrl, options = {}) {
+  const startedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const benchmarks = options.benchmarks ?? DEFAULT_POLICY_BENCHMARKS;
+  const allowLocalScans = Boolean(options.allowLocalScans);
+  const validated = await normalizeAndValidateUrl(rawUrl, { allowLocalScans });
+  const mcpUrl = validated.normalizedUrl;
+  const parsedUrl = new URL(mcpUrl);
+  const isLoopback = parsedUrl.hostname === "127.0.0.1" || parsedUrl.hostname === "localhost" || parsedUrl.hostname === "::1";
+  const baseHeaders = {
+    ...sanitizeAuthHeaders(options.authHeaders) ?? {}
+  };
+  if (options.bearerToken?.trim()) {
+    baseHeaders.Authorization = `Bearer ${options.bearerToken.trim()}`;
+  }
+  const suppliedAuth = Boolean(baseHeaders.Authorization || Object.keys(baseHeaders).length > 0);
+  const evidence = [];
+  const rawFindings = [];
+  const checks = [];
+  const limitations = [];
+  const assumptions = [
+    `Live MCP endpoint probed via JSON-RPC 2.0 (initialize + tools/list) under policy ${benchmarks.version}.`
+  ];
+  let initStatus = 0;
+  let initJson = null;
+  try {
+    const initRes = await postJsonWithTimeout(
+      mcpUrl,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          clientInfo: { name: "shipcheck-mcp-auditor", version: "1.0.0" },
+          capabilities: {}
+        }
+      },
+      baseHeaders
+    );
+    initStatus = initRes.status;
+    initJson = initRes.json;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Network failure";
+    evidence.push({
+      id: "ev_mcp_connect_err",
+      kind: "observation",
+      source: "shipcheck-mcp-auditor",
+      capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      locator: mcpUrl,
+      excerpt: `Failed to reach MCP endpoint: ${msg}`,
+      confidence: "high"
+    });
+    rawFindings.push({
+      id: "f_mcp_unreachable",
+      ruleId: "auto/mcp-endpoint-unreachable",
+      domain: "automation",
+      title: "Live MCP endpoint unreachable",
+      description: `POST ${mcpUrl} failed during MCP initialize handshake: ${msg}`,
+      severity: "critical",
+      confidence: "high",
+      blocker: true,
+      evidenceIds: ["ev_mcp_connect_err"],
+      remediation: "Ensure the MCP server is running and accepts JSON-RPC 2.0 POST requests.",
+      verificationCriteria: [`Verify POST ${mcpUrl} responds to JSON-RPC initialize.`]
+    });
+    checks.push({
+      id: "auto/mcp-handshake",
+      title: "MCP JSON-RPC 2.0 initialize handshake",
+      domain: "automation",
+      required: true,
+      status: "error",
+      evidenceIds: ["ev_mcp_connect_err"],
+      reason: msg
+    });
+    const evidenceMap2 = new Map(evidence.map((e) => [e.id, e]));
+    const findings2 = consolidateFindings(rawFindings, evidenceMap2);
+    return {
+      schemaVersion: AUDIT_SCHEMA_VERSION,
+      id: `audit_mcp_${crypto2.randomBytes(5).toString("hex")}`,
+      targetFingerprint: `mcp:${sha256Short2(mcpUrl)}`,
+      domains: ["automation"],
+      policyVersion: DEFAULT_POLICY_VERSION,
+      verdict: evaluateAuditVerdict(checks, findings2),
+      checks,
+      findings: findings2,
+      evidence,
+      limitations,
+      assumptions,
+      startedAt,
+      completedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  if ((initStatus === 401 || initStatus === 403) && !suppliedAuth) {
+    evidence.push({
+      id: "ev_mcp_auth_challenge",
+      kind: "observation",
+      source: "shipcheck-mcp-auditor",
+      capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      locator: mcpUrl,
+      excerpt: `MCP endpoint returned HTTP ${initStatus} without bearer token (authentication enforced).`,
+      confidence: "high"
+    });
+    checks.push(
+      {
+        id: "auto/mcp-auth-boundary",
+        title: "MCP endpoint authentication boundary",
+        domain: "automation",
+        required: true,
+        status: "passed",
+        evidenceIds: ["ev_mcp_auth_challenge"]
+      },
+      {
+        id: "auto/mcp-tool-schemas",
+        title: "MCP tools/list schema & risk inspection",
+        domain: "automation",
+        required: true,
+        status: "unassessed",
+        evidenceIds: ["ev_mcp_auth_challenge"],
+        reason: "Endpoint enforces authentication; pass --mcp-token or authHeaders to inspect registered tools."
+      }
+    );
+    limitations.push(
+      "Authenticated MCP endpoint rejected unauthenticated initialize; supply --mcp-token to inspect tool schemas."
+    );
+    const evidenceMap2 = new Map(evidence.map((e) => [e.id, e]));
+    const findings2 = consolidateFindings(rawFindings, evidenceMap2);
+    return {
+      schemaVersion: AUDIT_SCHEMA_VERSION,
+      id: `audit_mcp_${crypto2.randomBytes(5).toString("hex")}`,
+      targetFingerprint: `mcp:${sha256Short2(mcpUrl)}`,
+      domains: ["automation"],
+      policyVersion: DEFAULT_POLICY_VERSION,
+      verdict: evaluateAuditVerdict(checks, findings2),
+      checks,
+      findings: findings2,
+      evidence,
+      limitations,
+      assumptions,
+      startedAt,
+      completedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  const initResult = initJson?.result ?? null;
+  const initOk = initStatus >= 200 && initStatus < 300 && Boolean(initResult?.protocolVersion || initResult?.serverInfo);
+  const serverInfo = initResult?.serverInfo ?? {};
+  evidence.push({
+    id: "ev_mcp_init",
+    kind: "observation",
+    source: "shipcheck-mcp-auditor",
+    capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    locator: mcpUrl,
+    excerpt: `HTTP ${initStatus} | server=${serverInfo.name || "unknown"}@${serverInfo.version || "?"} | protocol=${String(initResult?.protocolVersion || "unknown")}`,
+    confidence: "high"
+  });
+  if (!initOk) {
+    rawFindings.push({
+      id: "f_mcp_bad_init",
+      ruleId: "auto/mcp-invalid-handshake",
+      domain: "automation",
+      title: `MCP initialize handshake failed (HTTP ${initStatus})`,
+      description: `POST ${mcpUrl} did not return a valid JSON-RPC 2.0 initialize result.`,
+      severity: "critical",
+      confidence: "high",
+      blocker: true,
+      evidenceIds: ["ev_mcp_init"],
+      remediation: "Implement JSON-RPC 2.0 initialize returning protocolVersion, capabilities, and serverInfo.",
+      verificationCriteria: ["POST initialize returns HTTP 200 with result.protocolVersion."]
+    });
+  }
+  checks.push({
+    id: "auto/mcp-handshake",
+    title: "MCP JSON-RPC 2.0 initialize handshake",
+    domain: "automation",
+    required: true,
+    status: initOk ? "passed" : "failed",
+    evidenceIds: ["ev_mcp_init"]
+  });
+  const toolsRes = await postJsonWithTimeout(
+    mcpUrl,
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    baseHeaders
+  );
+  const toolsResult = toolsRes.json?.result ?? null;
+  const tools = Array.isArray(toolsResult?.tools) ? toolsResult.tools : [];
+  evidence.push({
+    id: "ev_mcp_tools",
+    kind: "observation",
+    source: "shipcheck-mcp-auditor",
+    capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    locator: mcpUrl,
+    artifactHash: sha256Short2(JSON.stringify(tools)),
+    excerpt: `tools/list returned HTTP ${toolsRes.status} with ${tools.length} tool(s): ${tools.map((t) => t.name).filter(Boolean).slice(0, 8).join(", ") || "none"}`,
+    confidence: "high"
+  });
+  if (!suppliedAuth && toolsRes.status >= 200 && toolsRes.status < 300) {
+    const highRiskNames = tools.map((t) => t.name || "").filter((name) => HIGH_RISK_MCP_TOOL_REGEX.test(name));
+    const criticalUnauthNames = highRiskNames.filter(
+      (name) => CRITICAL_UNAUTH_MCP_TOOL_REGEX.test(name)
+    );
+    if (criticalUnauthNames.length > 0 && !isLoopback) {
+      rawFindings.push({
+        id: "f_mcp_unauth_crit",
+        ruleId: "auto/mcp-unauthenticated-critical-tools",
+        domain: "automation",
+        title: `Unauthenticated MCP endpoint exposes high-risk tools: ${criticalUnauthNames.join(", ")}`,
+        description: `Public MCP endpoint ${mcpUrl} allows unauthenticated tools/list and exposes destructive/execution tools.`,
+        severity: "critical",
+        confidence: "high",
+        blocker: true,
+        evidenceIds: ["ev_mcp_tools"],
+        remediation: "Require Bearer token / OAuth authentication on HTTP MCP endpoints before exposing mutating tools.",
+        verificationCriteria: ["Unauthenticated POST to MCP endpoint returns HTTP 401."]
+      });
+      checks.push({
+        id: "auto/mcp-auth-boundary",
+        title: "MCP endpoint authentication boundary",
+        domain: "automation",
+        required: true,
+        status: "failed",
+        evidenceIds: ["ev_mcp_tools"]
+      });
+    } else if (highRiskNames.length > 0) {
+      rawFindings.push({
+        id: "f_mcp_unauth_warn",
+        ruleId: "auto/mcp-unauthenticated-endpoint",
+        domain: "automation",
+        title: `MCP endpoint responds without bearer authentication (${highRiskNames.length} action tool(s))`,
+        description: `${mcpUrl} accepted unauthenticated initialize/tools/list calls while exposing state-changing or network tools (${highRiskNames.slice(0, 4).join(", ")}).`,
+        severity: isLoopback ? "low" : "medium",
+        confidence: "high",
+        blocker: false,
+        evidenceIds: ["ev_mcp_tools"],
+        remediation: "Configure bearer token auth (e.g., SHIPCHECK_MCP_TOKEN) before exposing this MCP server outside localhost.",
+        verificationCriteria: ["Verify unauthenticated MCP requests return HTTP 401 in production."]
+      });
+      checks.push({
+        id: "auto/mcp-auth-boundary",
+        title: "MCP endpoint authentication boundary",
+        domain: "automation",
+        required: true,
+        status: "passed",
+        evidenceIds: ["ev_mcp_tools"]
+      });
+    } else {
+      checks.push({
+        id: "auto/mcp-auth-boundary",
+        title: "MCP endpoint authentication boundary",
+        domain: "automation",
+        required: true,
+        status: "passed",
+        evidenceIds: ["ev_mcp_tools"]
+      });
+    }
+  } else {
+    checks.push({
+      id: "auto/mcp-auth-boundary",
+      title: "MCP endpoint authentication boundary",
+      domain: "automation",
+      required: true,
+      status: "passed",
+      evidenceIds: ["ev_mcp_init"]
+    });
+  }
+  let toolSchemaFailed = toolsRes.status >= 400 || !Array.isArray(toolsResult?.tools);
+  if (toolSchemaFailed) {
+    rawFindings.push({
+      id: "f_mcp_tools_list_fail",
+      ruleId: "auto/mcp-tools-list-failed",
+      domain: "automation",
+      title: `MCP tools/list failed (HTTP ${toolsRes.status})`,
+      description: "MCP server failed to return a tools array from tools/list.",
+      severity: "critical",
+      confidence: "high",
+      blocker: true,
+      evidenceIds: ["ev_mcp_tools"],
+      remediation: "Return { tools: [...] } from JSON-RPC tools/list.",
+      verificationCriteria: ["Verify tools/list returns HTTP 200 with a tools array."]
+    });
+  } else {
+    const missingSchemas = [];
+    const missingDescriptions = [];
+    for (const tool of tools) {
+      const name = tool.name || "(unnamed)";
+      if (!tool.inputSchema || tool.inputSchema.type !== "object") {
+        missingSchemas.push(name);
+      }
+      if (!tool.description || tool.description.trim().length < 10) {
+        missingDescriptions.push(name);
+      }
+    }
+    if (missingSchemas.length > 0) {
+      toolSchemaFailed = true;
+      rawFindings.push({
+        id: "f_mcp_missing_schema",
+        ruleId: "auto/mcp-missing-input-schema",
+        domain: "automation",
+        title: `MCP tools missing typed object inputSchema: ${missingSchemas.join(", ")}`,
+        description: "Tools without JSON Schema object definitions invite malformed LLM arguments and runtime injection.",
+        severity: "high",
+        confidence: "high",
+        blocker: true,
+        evidenceIds: ["ev_mcp_tools"],
+        remediation: 'Add explicit JSON Schema (type: "object", properties, required) to every MCP tool.',
+        verificationCriteria: ["Confirm every tool in tools/list includes an object inputSchema."]
+      });
+    }
+    if (missingDescriptions.length > 0) {
+      rawFindings.push({
+        id: "f_mcp_weak_desc",
+        ruleId: "auto/mcp-weak-tool-descriptions",
+        domain: "automation",
+        title: `MCP tools lack clear descriptions: ${missingDescriptions.join(", ")}`,
+        description: "Vague or empty tool descriptions increase mis-invocations by LLM planners.",
+        severity: "medium",
+        confidence: "high",
+        blocker: false,
+        evidenceIds: ["ev_mcp_tools"],
+        remediation: "Provide concise descriptions specifying side effects, inputs, and preconditions for each tool.",
+        verificationCriteria: ["Ensure every MCP tool has >= 10 char description."]
+      });
+    }
+    if (tools.length > 40) {
+      rawFindings.push({
+        id: "f_mcp_tool_bloat",
+        ruleId: "auto/mcp-tool-surface-bloat",
+        domain: "automation",
+        title: `Large MCP tool surface (${tools.length} tools) may degrade tool selection accuracy`,
+        description: "Exposing >40 tools on one MCP endpoint bloats agent system prompts and increases mis-routing.",
+        severity: "low",
+        confidence: "medium",
+        blocker: false,
+        evidenceIds: ["ev_mcp_tools"],
+        remediation: "Group or scope MCP tools by domain (<40 per server endpoint).",
+        verificationCriteria: ["Keep exposed MCP tools focused and <= 40 per endpoint."]
+      });
+    }
+  }
+  checks.push({
+    id: "auto/mcp-tool-schemas",
+    title: "MCP tools/list schema & risk inspection",
+    domain: "automation",
+    required: true,
+    status: toolSchemaFailed ? "failed" : "passed",
+    evidenceIds: ["ev_mcp_tools"]
+  });
+  const evidenceMap = new Map(evidence.map((e) => [e.id, e]));
+  const findings = consolidateFindings(rawFindings, evidenceMap);
+  const verdict = evaluateAuditVerdict(checks, findings);
+  return {
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    id: `audit_mcp_${crypto2.randomBytes(5).toString("hex")}`,
+    targetFingerprint: `mcp:${sha256Short2(`${mcpUrl}|${tools.length}`)}`,
+    domains: ["automation"],
+    policyVersion: DEFAULT_POLICY_VERSION,
+    verdict,
+    checks,
+    findings,
+    evidence,
+    limitations,
+    assumptions,
+    startedAt,
+    completedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function collectAgentCodeFiles(rootDir) {
+  const ignored = /* @__PURE__ */ new Set([
+    "node_modules",
+    ".git",
+    "dist",
+    "bin",
+    "build",
+    ".next",
+    "coverage",
+    "playwright-report",
+    ".shipcheck",
+    "tests",
+    "eval"
+  ]);
+  const results = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (ignored.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && /\.(?:ts|tsx|js|jsx|mjs|cjs|py)$/i.test(entry.name)) {
+        const rel = path.relative(rootDir, full).replace(/\\/g, "/");
+        if (rel === "scripts/shipcheck-code.ts" || rel === "backend/src/scanner/automationEngine.ts" || rel.includes(".test.") || rel.includes(".spec.")) {
+          continue;
+        }
+        results.push(full);
+      }
+    }
+  };
+  walk(rootDir);
+  return results;
+}
+async function auditAgentCodebase(rootDir, options = {}) {
+  const startedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const benchmarks = options.benchmarks ?? DEFAULT_POLICY_BENCHMARKS;
+  const resolvedRoot = path.resolve(rootDir);
+  const files = collectAgentCodeFiles(resolvedRoot);
+  const evidence = [];
+  const rawFindings = [];
+  const checks = [];
+  const limitations = [];
+  const assumptions = [
+    `Agent codebase & MCP config audited statically under policy ${benchmarks.version}.`
+  ];
+  let agentFilesDetected = 0;
+  let hasUnsafeToolExec = false;
+  let hasUnboundedLoop = false;
+  let hasMissingTokenCap = false;
+  const llmCallRegex = /\b(?:generateContent|chat\.completions\.create|messages\.create|generateText|streamText)\s*\(/g;
+  const loopRegex = /\bwhile\s*\(\s*true\s*\)|for\s*\(\s*;\s*;\s*\)/g;
+  const unsafeExecRegex = /\b(?:eval|new\s+Function|execSync|child_process\.exec)\s*\(/g;
+  for (const absPath of files) {
+    const relPath = path.relative(resolvedRoot, absPath).replace(/\\/g, "/");
+    const content = fs.readFileSync(absPath, "utf8");
+    const isAgentFile = /@google\/genai|openai|@anthropic-ai|langchain|@modelcontextprotocol\/sdk|ai\/rsc|maxSteps|tools\/list/i.test(
+      content
+    );
+    if (!isAgentFile) continue;
+    agentFilesDetected += 1;
+    const evId = `ev_agent_file_${agentFilesDetected}`;
+    evidence.push({
+      id: evId,
+      kind: "source",
+      source: "shipcheck-agent-static-scanner",
+      capturedAt: startedAt,
+      locator: relPath,
+      artifactHash: sha256Short2(content),
+      excerpt: `Detected AI/MCP integration patterns in ${relPath}.`,
+      confidence: "high"
+    });
+    if (unsafeExecRegex.test(content) && !content.includes("shipcheck-ignore")) {
+      hasUnsafeToolExec = true;
+      rawFindings.push({
+        id: `f_agent_exec_${agentFilesDetected}`,
+        ruleId: "auto/agent-unsafe-tool-execution",
+        domain: "automation",
+        title: `Agent/MCP module invokes unsafe dynamic execution (${relPath})`,
+        description: `${relPath} combines LLM/MCP integration with dynamic code evaluation or shell exec without isolation.`,
+        severity: "critical",
+        confidence: "high",
+        blocker: true,
+        evidenceIds: [evId],
+        remediation: "Never pass LLM/tool arguments into dynamic eval or shell exec; use typed dispatch tables.",
+        verificationCriteria: [`Remove unsafe dynamic execution calls from ${relPath}.`]
+      });
+    }
+    if (loopRegex.test(content) && !/(?:maxSteps|maxIterations|maxTurns|circuitBreaker|abortSignal)/i.test(content)) {
+      hasUnboundedLoop = true;
+      rawFindings.push({
+        id: `f_agent_loop_${agentFilesDetected}`,
+        ruleId: "auto/agent-unbounded-loop",
+        domain: "automation",
+        title: `Potentially unbounded agent execution loop in ${relPath}`,
+        description: `${relPath} uses an infinite while(true)/for(;;) loop without explicit maxSteps, maxIterations, or abortSignal caps.`,
+        severity: "high",
+        confidence: "medium",
+        blocker: true,
+        evidenceIds: [evId],
+        remediation: "Enforce explicit maxSteps/maxIterations and a per-run cost/timeout budget.",
+        verificationCriteria: [`Add explicit step limit and AbortSignal termination in ${relPath}.`]
+      });
+    }
+    if (llmCallRegex.test(content) && !/(?:maxOutputTokens|max_tokens|maxTokens)/i.test(content)) {
+      hasMissingTokenCap = true;
+      rawFindings.push({
+        id: `f_agent_tokens_${agentFilesDetected}`,
+        ruleId: "auto/agent-missing-token-budget",
+        domain: "automation",
+        title: `LLM inference call lacks maxOutputTokens / max_tokens cap (${relPath})`,
+        description: `${relPath} invokes an LLM SDK without setting explicit output token caps.`,
+        severity: "medium",
+        confidence: "medium",
+        blocker: false,
+        evidenceIds: [evId],
+        remediation: "Set maxOutputTokens / max_tokens on inference calls to bound latency and cost.",
+        verificationCriteria: [`Configure output token limit on LLM calls in ${relPath}.`]
+      });
+    }
+  }
+  const mcpJsonPath = path.join(resolvedRoot, ".mcp.json");
+  const mcpReports = [];
+  if (fs.existsSync(mcpJsonPath)) {
+    try {
+      const mcpDoc = JSON.parse(fs.readFileSync(mcpJsonPath, "utf8"));
+      const servers = Object.entries(mcpDoc.mcpServers ?? {});
+      evidence.push({
+        id: "ev_agent_mcp_json",
+        kind: "source",
+        source: ".mcp.json",
+        capturedAt: startedAt,
+        locator: ".mcp.json",
+        excerpt: `Declared ${servers.length} MCP server(s): ${servers.map(([k]) => k).join(", ")}`,
+        confidence: "high"
+      });
+      for (const [name, cfg] of servers) {
+        if (cfg.url && /^https?:\/\//i.test(cfg.url) && !cfg.url.includes("${")) {
+          try {
+            const sub = await auditMcpEndpoint(cfg.url, {
+              targetLabel: name,
+              allowLocalScans: options.allowLocalScans,
+              bearerToken: options.mcpToken,
+              benchmarks
+            });
+            mcpReports.push(sub);
+          } catch (err) {
+            limitations.push(
+              `Skipped live probe of MCP server "${name}" (${cfg.url}): ${err instanceof Error ? err.message : "unreachable"}`
+            );
+          }
+        }
+      }
+    } catch {
+      limitations.push("Found .mcp.json but failed to parse JSON.");
+    }
+  }
+  if (agentFilesDetected === 0 && mcpReports.length === 0) {
+    checks.push({
+      id: "auto/agent-code-guardrails",
+      title: "Agent SDK & tool safety guardrails",
+      domain: "automation",
+      required: false,
+      status: "not_applicable",
+      evidenceIds: [],
+      reason: "No AI agent SDK calls or live .mcp.json HTTP servers detected in directory."
+    });
+  } else {
+    checks.push(
+      {
+        id: "auto/agent-code-guardrails",
+        title: "Agent SDK & tool execution safety",
+        domain: "automation",
+        required: true,
+        status: hasUnsafeToolExec || hasUnboundedLoop ? "failed" : "passed",
+        evidenceIds: evidence.slice(0, 4).map((e) => e.id)
+      },
+      {
+        id: "auto/agent-token-budgets",
+        title: "LLM token & loop budget caps",
+        domain: "automation",
+        required: false,
+        status: hasMissingTokenCap ? "failed" : "passed",
+        evidenceIds: evidence.slice(0, 4).map((e) => e.id)
+      }
+    );
+  }
+  for (const sub of mcpReports) {
+    checks.push(...sub.checks);
+    rawFindings.push(...sub.findings);
+    evidence.push(...sub.evidence);
+    limitations.push(...sub.limitations);
+  }
+  const evidenceMap = new Map(evidence.map((e) => [e.id, e]));
+  const findings = consolidateFindings(rawFindings, evidenceMap);
+  const verdict = evaluateAuditVerdict(checks, findings);
+  return {
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    id: `audit_agent_${crypto2.randomBytes(5).toString("hex")}`,
+    targetFingerprint: `agent:${sha256Short2(`${resolvedRoot}|${agentFilesDetected}`)}`,
+    domains: ["automation"],
+    policyVersion: DEFAULT_POLICY_VERSION,
+    verdict,
+    checks,
+    findings,
+    evidence,
+    limitations,
+    assumptions,
+    startedAt,
+    completedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
 
 // backend/src/scanner/businessEngine.ts
 import crypto3 from "node:crypto";
 import * as cheerio from "cheerio";
+import { chromium as chromium3 } from "playwright";
+
+// backend/src/scanner/browserResolver.ts
+import fs2 from "node:fs";
+import os from "node:os";
+import path2 from "node:path";
+import { chromium } from "playwright";
+var cachedExecutablePath;
+function findBinaryInDir(baseDir) {
+  if (!fs2.existsSync(baseDir)) return null;
+  let entries;
+  try {
+    entries = fs2.readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const sorted = [...entries].sort((a, b) => b.name.localeCompare(a.name, void 0, { numeric: true }));
+  for (const entry of sorted) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith("chromium-")) {
+      const candidate = path2.join(baseDir, entry.name, "chrome-linux64", "chrome");
+      if (fs2.existsSync(candidate)) return candidate;
+      const macCandidate = path2.join(
+        baseDir,
+        entry.name,
+        "chrome-mac-arm64",
+        "Google Chrome for Testing.app",
+        "Contents",
+        "MacOS",
+        "Google Chrome for Testing"
+      );
+      if (fs2.existsSync(macCandidate)) return macCandidate;
+    }
+  }
+  for (const entry of sorted) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith("chromium_headless_shell-")) {
+      const candidate = path2.join(
+        baseDir,
+        entry.name,
+        "chrome-headless-shell-linux64",
+        "chrome-headless-shell"
+      );
+      if (fs2.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+function resolveChromiumExecutablePath() {
+  if (cachedExecutablePath !== void 0) {
+    return cachedExecutablePath ?? void 0;
+  }
+  const envPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim();
+  if (envPath && fs2.existsSync(envPath)) {
+    cachedExecutablePath = envPath;
+    return envPath;
+  }
+  try {
+    const defaultPath = chromium.executablePath();
+    if (defaultPath && fs2.existsSync(defaultPath)) {
+      cachedExecutablePath = defaultPath;
+      return defaultPath;
+    }
+  } catch {
+  }
+  const searchDirs = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH?.trim(),
+    "/ms-playwright",
+    path2.join(os.homedir(), ".cache", "ms-playwright")
+  ].filter((d) => Boolean(d));
+  for (const dir of searchDirs) {
+    const found = findBinaryInDir(dir);
+    if (found) {
+      cachedExecutablePath = found;
+      return found;
+    }
+  }
+  const systemCandidates = [
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome"
+  ];
+  for (const candidate of systemCandidates) {
+    if (fs2.existsSync(candidate)) {
+      cachedExecutablePath = candidate;
+      return candidate;
+    }
+  }
+  cachedExecutablePath = null;
+  return void 0;
+}
+
+// backend/src/scanner/marketSignalEngine.ts
+import { chromium as chromium2 } from "playwright";
+async function fetchJsonWithTimeout(url, fetchImpl, init = {}, timeoutMs = 6e3) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "ShipCheck-MarketProbe/1.0 (+https://shipcheck.dev)",
+        Accept: "application/json",
+        ...init.headers || {}
+      }
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} from ${new URL(url).hostname}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchTextWithTimeout(url, fetchImpl, timeoutMs = 6e3) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, {
+      method: "GET",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "ShipCheck-MarketProbe/1.0 (+https://shipcheck.dev)",
+        Accept: "application/rss+xml, application/xml, text/xml, text/html"
+      }
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} from ${new URL(url).hostname}`);
+    }
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function parseRssItems(xml) {
+  const items = [];
+  const itemMatches = xml.matchAll(/<item>([\s\S]*?)<\/item>/gi);
+  for (const match of itemMatches) {
+    const block = match[1] || "";
+    const title = (block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i)?.[1] || "").trim();
+    const link = (block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || "").trim();
+    const pubDate = (block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || "").trim();
+    if (title && /^https?:\/\//i.test(link)) {
+      items.push({ title, link, pubDate: pubDate || void 0 });
+    }
+    if (items.length >= 10) break;
+  }
+  return items;
+}
+function extractUrlsFromText(text) {
+  const urls = [];
+  for (const match of text.matchAll(/https?:\/\/[^\s"'<>)]+/gi)) {
+    try {
+      const parsed = new URL(match[0]);
+      if (!parsed.hostname.includes("reddit.com") && !parsed.hostname.includes("news.ycombinator.com") && !parsed.hostname.includes("github.com") && !parsed.hostname.includes("google.com") && !parsed.hostname.includes("npmjs.com")) {
+        urls.push(parsed.origin + (parsed.pathname.includes("pricing") ? parsed.pathname : ""));
+      }
+    } catch {
+    }
+  }
+  return urls;
+}
+async function discoverCommercialUrlsWithBrowser(query, allowLocalScans) {
+  if (process.env.FORCE_HTTP_FALLBACK === "true") {
+    return [];
+  }
+  let browser;
+  try {
+    const remoteWs = process.env.BROWSER_WS_ENDPOINT?.trim();
+    const executablePath = resolveChromiumExecutablePath();
+    browser = remoteWs ? await chromium2.connectOverCDP(remoteWs).catch(() => chromium2.connect(remoteWs)) : await chromium2.launch({
+      ...executablePath ? { executablePath } : {},
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    });
+    const page = await browser.newPage();
+    await page.route("**/*", async (route) => {
+      const reqUrl = route.request().url();
+      if (route.request().resourceType() === "image" || route.request().resourceType() === "font") {
+        return route.abort();
+      }
+      if (reqUrl.startsWith("http")) {
+        try {
+          await normalizeAndValidateUrl(reqUrl, { allowLocalScans });
+        } catch {
+          return route.abort();
+        }
+      }
+      return route.continue();
+    });
+    const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`${query} pricing software`)}`;
+    await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 7e3 });
+    const links = await page.evaluate(() => {
+      return Array.from(document.querySelectorAll("a.result__a, a[href]")).map((el) => el.href).filter((h) => /^https?:\/\//i.test(h)).slice(0, 20);
+    });
+    const out = [];
+    for (const link of links) {
+      try {
+        const parsed = new URL(link);
+        if (parsed.hostname.includes("duckduckgo.com") || parsed.hostname.includes("reddit.com") || parsed.hostname.includes("wikipedia.org") || parsed.hostname.includes("youtube.com")) {
+          continue;
+        }
+        await normalizeAndValidateUrl(link, { allowLocalScans });
+        out.push(link);
+        if (out.length >= 4) break;
+      } catch {
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    if (browser) await browser.close().catch(() => {
+    });
+  }
+}
+async function gatherMarketSignals(rawQuery, options = {}) {
+  const query = rawQuery.trim();
+  const lookbackDays = Math.max(7, Math.min(90, options.lookbackDays ?? 30));
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const capturedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const nowSec = Math.floor(Date.now() / 1e3);
+  const cutoffRecentSec = nowSec - lookbackDays * 86400;
+  const cutoffYearSec = nowSec - 365 * 86400;
+  const recentIsoDate = new Date(cutoffRecentSec * 1e3).toISOString().slice(0, 10);
+  const sourcesQueried = [];
+  const sourcesSucceeded = [];
+  const limitations = [];
+  const topMatches = [];
+  const discoveredUrlSet = /* @__PURE__ */ new Set();
+  let signals30d = 0;
+  let signals365d = 0;
+  let highIntentPainHits = 0;
+  let openSourceRepoCount = 0;
+  let topRepoStars = 0;
+  const painRegex = /\b(alternative|replace|looking for|need a tool|recommend|pain|frustrat|pricing|broken|worth paying|hate|struggling|how do you)\b/i;
+  const tasks = [];
+  sourcesQueried.push("hacker_news");
+  tasks.push(
+    (async () => {
+      try {
+        const recentUrl = `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(
+          query
+        )}&tags=(story,ask_hn,show_hn)&numericFilters=created_at_i>${cutoffRecentSec}&hitsPerPage=10`;
+        const yearUrl = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
+          query
+        )}&tags=(story,ask_hn,show_hn)&numericFilters=created_at_i>${cutoffYearSec}&hitsPerPage=5`;
+        const [recentData, yearData] = await Promise.all([
+          fetchJsonWithTimeout(recentUrl, fetchImpl),
+          fetchJsonWithTimeout(yearUrl, fetchImpl)
+        ]);
+        sourcesSucceeded.push("hacker_news");
+        signals30d += recentData.nbHits ?? recentData.hits?.length ?? 0;
+        signals365d += yearData.nbHits ?? recentData.nbHits ?? 0;
+        for (const hit of recentData.hits ?? []) {
+          const title = hit.title || "HN thread";
+          if (painRegex.test(title)) highIntentPainHits += 1;
+          topMatches.push({
+            source: "hacker_news",
+            title,
+            url: hit.url || `https://news.ycombinator.com/item?id=${hit.objectID}`,
+            publishedAt: hit.created_at,
+            engagementScore: (hit.points ?? 0) + (hit.num_comments ?? 0)
+          });
+          if (hit.url) {
+            for (const u of extractUrlsFromText(hit.url)) discoveredUrlSet.add(u);
+          }
+        }
+      } catch (err) {
+        limitations.push(
+          `HN Algolia lookup unavailable (${err instanceof Error ? err.message : "network error"}).`
+        );
+      }
+    })()
+  );
+  sourcesQueried.push("github");
+  tasks.push(
+    (async () => {
+      try {
+        const ghHeaders = {
+          Accept: "application/vnd.github+json"
+        };
+        if (process.env.GITHUB_TOKEN) {
+          ghHeaders.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+        }
+        const repoUrl = `https://api.github.com/search/repositories?q=${encodeURIComponent(
+          `${query} pushed:>=${recentIsoDate}`
+        )}&sort=stars&order=desc&per_page=5`;
+        const repoData = await fetchJsonWithTimeout(repoUrl, fetchImpl, { headers: ghHeaders });
+        sourcesSucceeded.push("github");
+        const repoHits = repoData.total_count ?? repoData.items?.length ?? 0;
+        openSourceRepoCount = repoHits;
+        signals30d += Math.min(repoHits, 50);
+        signals365d += repoHits;
+        for (const repo of repoData.items ?? []) {
+          const stars = repo.stargazers_count ?? 0;
+          if (stars > topRepoStars) topRepoStars = stars;
+          topMatches.push({
+            source: "github",
+            title: `${repo.full_name} (${stars}\u2605)`,
+            url: repo.html_url,
+            publishedAt: repo.pushed_at,
+            engagementScore: stars,
+            snippet: repo.description || void 0
+          });
+          if (repo.homepage && /^https?:\/\//i.test(repo.homepage)) {
+            discoveredUrlSet.add(repo.homepage);
+          }
+        }
+      } catch (err) {
+        limitations.push(
+          `GitHub Search API lookup unavailable (${err instanceof Error ? err.message : "rate/network error"}).`
+        );
+      }
+    })()
+  );
+  sourcesQueried.push("npm");
+  tasks.push(
+    (async () => {
+      try {
+        const npmUrl = `https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(query)}&size=5`;
+        const npmData = await fetchJsonWithTimeout(npmUrl, fetchImpl);
+        sourcesSucceeded.push("npm");
+        const cutoffMs = cutoffRecentSec * 1e3;
+        for (const obj of npmData.objects ?? []) {
+          const pkg = obj.package;
+          const pubMs = pkg.date ? Date.parse(pkg.date) : 0;
+          if (pubMs >= cutoffMs) {
+            signals30d += 1;
+          }
+          signals365d += 1;
+          topMatches.push({
+            source: "npm",
+            title: `npm: ${pkg.name}`,
+            url: pkg.links?.npm || `https://www.npmjs.com/package/${pkg.name}`,
+            publishedAt: pkg.date,
+            snippet: pkg.description
+          });
+        }
+      } catch (err) {
+        limitations.push(
+          `npm registry lookup unavailable (${err instanceof Error ? err.message : "network error"}).`
+        );
+      }
+    })()
+  );
+  sourcesQueried.push("reddit");
+  tasks.push(
+    (async () => {
+      try {
+        const redditUrl = `https://www.reddit.com/search.json?q=${encodeURIComponent(
+          query
+        )}&t=month&sort=relevance&limit=8`;
+        const redditData = await fetchJsonWithTimeout(redditUrl, fetchImpl);
+        sourcesSucceeded.push("reddit");
+        const posts = redditData.data?.children ?? [];
+        signals30d += posts.length;
+        signals365d += posts.length;
+        for (const child of posts) {
+          const d = child.data;
+          if (!d?.title) continue;
+          if (painRegex.test(`${d.title} ${d.selftext || ""}`)) {
+            highIntentPainHits += 1;
+          }
+          topMatches.push({
+            source: "reddit",
+            title: d.title,
+            url: d.permalink ? `https://www.reddit.com${d.permalink}` : d.url || "https://www.reddit.com",
+            publishedAt: d.created_utc ? new Date(d.created_utc * 1e3).toISOString() : void 0,
+            engagementScore: (d.score ?? 0) + (d.num_comments ?? 0)
+          });
+          for (const u of extractUrlsFromText(d.selftext || "")) {
+            discoveredUrlSet.add(u);
+          }
+        }
+      } catch (err) {
+        limitations.push(
+          `Reddit search unavailable (${err instanceof Error ? err.message : "blocked/network error"}).`
+        );
+      }
+    })()
+  );
+  const serperKey = process.env.SERPER_API_KEY?.trim();
+  const googleKey = process.env.GOOGLE_SEARCH_API_KEY?.trim();
+  const googleCx = process.env.GOOGLE_SEARCH_CX?.trim();
+  if (serperKey) {
+    sourcesQueried.push("google_search");
+    tasks.push(
+      (async () => {
+        try {
+          const data = await fetchJsonWithTimeout("https://google.serper.dev/search", fetchImpl, {
+            method: "POST",
+            headers: {
+              "X-API-KEY": serperKey,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ q: query, tbs: "qdr:m", num: 8 })
+          });
+          sourcesSucceeded.push("google_search");
+          const organic = data.organic ?? [];
+          signals30d += organic.length;
+          signals365d += organic.length;
+          for (const item of organic) {
+            if (!item.link || !item.title) continue;
+            if (painRegex.test(`${item.title} ${item.snippet || ""}`)) highIntentPainHits += 1;
+            topMatches.push({
+              source: "google_search",
+              title: item.title,
+              url: item.link,
+              publishedAt: item.date,
+              snippet: item.snippet
+            });
+            for (const u of extractUrlsFromText(item.link)) discoveredUrlSet.add(u);
+          }
+        } catch (err) {
+          limitations.push(
+            `Google Serper search unavailable (${err instanceof Error ? err.message : "network error"}).`
+          );
+        }
+      })()
+    );
+  } else if (googleKey && googleCx) {
+    sourcesQueried.push("google_search");
+    tasks.push(
+      (async () => {
+        try {
+          const csUrl = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(
+            googleKey
+          )}&cx=${encodeURIComponent(googleCx)}&q=${encodeURIComponent(query)}&dateRestrict=m1&num=8`;
+          const data = await fetchJsonWithTimeout(csUrl, fetchImpl);
+          sourcesSucceeded.push("google_search");
+          const items = data.items ?? [];
+          signals30d += items.length;
+          signals365d += Number(data.searchInformation?.totalResults || items.length);
+          for (const item of items) {
+            if (!item.link || !item.title) continue;
+            if (painRegex.test(`${item.title} ${item.snippet || ""}`)) highIntentPainHits += 1;
+            topMatches.push({
+              source: "google_search",
+              title: item.title,
+              url: item.link,
+              snippet: item.snippet
+            });
+            for (const u of extractUrlsFromText(item.link)) discoveredUrlSet.add(u);
+          }
+        } catch (err) {
+          limitations.push(
+            `Google Custom Search unavailable (${err instanceof Error ? err.message : "network error"}).`
+          );
+        }
+      })()
+    );
+  } else {
+    sourcesQueried.push("google_news");
+    tasks.push(
+      (async () => {
+        try {
+          const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(
+            `${query} when:${lookbackDays}d`
+          )}&hl=en-US&gl=US&ceid=US:en`;
+          const xml = await fetchTextWithTimeout(rssUrl, fetchImpl);
+          sourcesSucceeded.push("google_news");
+          const items = parseRssItems(xml);
+          signals30d += items.length;
+          signals365d += items.length;
+          for (const item of items) {
+            if (painRegex.test(item.title)) highIntentPainHits += 1;
+            topMatches.push({
+              source: "google_news",
+              title: item.title,
+              url: item.link,
+              publishedAt: item.pubDate
+            });
+          }
+        } catch (err) {
+          limitations.push(
+            `Google News 30d feed unavailable (${err instanceof Error ? err.message : "network error"}).`
+          );
+        }
+      })()
+    );
+  }
+  await Promise.all(tasks);
+  if (options.useBrowserDiscovery !== false && discoveredUrlSet.size < 2 && sourcesSucceeded.length > 0) {
+    sourcesQueried.push("agent_browser");
+    const browserUrls = await discoverCommercialUrlsWithBrowser(
+      query,
+      Boolean(options.allowLocalScans)
+    );
+    if (browserUrls.length > 0) {
+      sourcesSucceeded.push("agent_browser");
+      for (const u of browserUrls) {
+        discoveredUrlSet.add(u);
+        topMatches.push({
+          source: "agent_browser",
+          title: `Discovered competitor candidate: ${new URL(u).hostname}`,
+          url: u
+        });
+      }
+    }
+  }
+  return {
+    query,
+    lookbackDays,
+    capturedAt,
+    sourcesQueried,
+    sourcesSucceeded,
+    signals30d,
+    signals365d,
+    highIntentPainHits,
+    openSourceRepoCount,
+    topRepoStars,
+    discoveredCommercialUrls: Array.from(discoveredUrlSet).slice(0, 5),
+    topMatches: topMatches.slice(0, 15),
+    limitations
+  };
+}
+
+// backend/src/scanner/businessEngine.ts
 function sha256Short3(input) {
   return crypto3.createHash("sha256").update(input).digest("hex").slice(0, 16);
 }
-async function fetchHtmlSnapshot(rawUrl, allowLocalScans) {
+async function fetchHtmlSnapshot(rawUrl, allowLocalScans, authHeaders) {
   const validated = await normalizeAndValidateUrl(rawUrl, { allowLocalScans });
+  const origin = new URL(validated.normalizedUrl).origin;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8e3);
   try {
+    const headers = {
+      "User-Agent": "ShipCheck-BusinessAudit/1.0",
+      Accept: "text/html,application/xhtml+xml"
+    };
+    if (authHeaders) {
+      for (const [k, v] of Object.entries(authHeaders)) {
+        headers[k] = v;
+      }
+    }
     const response = await fetch(validated.normalizedUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
-      headers: {
-        "User-Agent": "ShipCheck-BusinessAudit/1.0",
-        Accept: "text/html,application/xhtml+xml"
-      }
+      headers
     });
+    if (response.url) {
+      await normalizeAndValidateUrl(response.url, { allowLocalScans });
+    }
+    const finalOrigin = new URL(response.url || validated.normalizedUrl).origin;
+    if (finalOrigin !== origin && authHeaders) {
+    }
     const html = (await response.text()).slice(0, 512e3);
     return {
       url: response.url || validated.normalizedUrl,
       status: response.status,
-      html
+      html,
+      renderedVia: "http"
     };
   } finally {
     clearTimeout(timeout);
   }
 }
-async function inspectLiveOfferPage(rawUrl, allowLocalScans) {
-  const snap = await fetchHtmlSnapshot(rawUrl, allowLocalScans);
+async function fetchRenderedOfferSnapshot(rawUrl, allowLocalScans, authHeaders) {
+  const validated = await normalizeAndValidateUrl(rawUrl, { allowLocalScans });
+  if (process.env.FORCE_HTTP_FALLBACK === "true") {
+    return fetchHtmlSnapshot(validated.normalizedUrl, allowLocalScans, authHeaders);
+  }
+  let browser;
+  try {
+    const remoteWs = process.env.BROWSER_WS_ENDPOINT?.trim();
+    const executablePath = resolveChromiumExecutablePath();
+    browser = remoteWs ? await chromium3.connectOverCDP(remoteWs).catch(() => chromium3.connect(remoteWs)) : await chromium3.launch({
+      ...executablePath ? { executablePath } : {},
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    });
+  } catch {
+    return fetchHtmlSnapshot(validated.normalizedUrl, allowLocalScans, authHeaders);
+  }
+  const origin = new URL(validated.normalizedUrl).origin;
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      userAgent: "ShipCheck-BusinessAudit/1.0"
+    });
+    const page = await context.newPage();
+    await page.route("**/*", async (route) => {
+      const req = route.request();
+      const reqUrl = req.url();
+      const rType = req.resourceType();
+      if (rType === "media" || rType === "font") {
+        return route.abort();
+      }
+      if (reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) {
+        try {
+          await normalizeAndValidateUrl(reqUrl, { allowLocalScans });
+        } catch {
+          return route.abort();
+        }
+      }
+      if (authHeaders) {
+        try {
+          if (new URL(reqUrl).origin === origin) {
+            return route.continue({ headers: { ...req.headers(), ...authHeaders } });
+          }
+        } catch {
+        }
+      }
+      return route.continue();
+    });
+    const response = await page.goto(validated.normalizedUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: 12e3
+    });
+    await page.waitForLoadState("networkidle", { timeout: 2500 }).catch(() => {
+    });
+    await page.waitForTimeout(350);
+    const html = (await page.content()).slice(0, 512e3);
+    return {
+      url: page.url() || validated.normalizedUrl,
+      status: response?.status() ?? 200,
+      html,
+      renderedVia: "playwright"
+    };
+  } catch {
+    return fetchHtmlSnapshot(validated.normalizedUrl, allowLocalScans, authHeaders);
+  } finally {
+    await browser.close().catch(() => {
+    });
+  }
+}
+async function inspectLiveOfferPage(rawUrl, allowLocalScans, authHeaders) {
+  const snap = await fetchRenderedOfferSnapshot(rawUrl, allowLocalScans, authHeaders);
   const $ = cheerio.load(snap.html);
   const bodyText = $("body").text().replace(/\s+/g, " ").trim();
   const lowerBody = bodyText.toLowerCase();
-  const h1Text = $("h1").first().text().replace(/\s+/g, " ").trim();
-  const priceRegex = /(?:[$€£]\s?\d+(?:[.,]\d{1,2})?(?:\s*\/\s*(?:mo|month|yr|year|seat|user))?)/gi;
-  const rawPriceMatches = bodyText.match(priceRegex) ?? [];
+  const h1Text = $("h1").first().text().replace(/\s+/g, " ").trim() || $('[role="heading"][aria-level="1"]').first().text().replace(/\s+/g, " ").trim();
+  const recurringPriceRegex = /(?:[$€£]\s?\d+(?:[.,]\d{1,2})?\s*\/\s*(?:mo|month|yr|year|seat|user))/gi;
+  const generalPriceRegex = /(?:[$€£]\s?\d+(?:[.,]\d{1,2})?(?:\s*\/\s*(?:mo|month|yr|year|seat|user))?)/gi;
+  const recurringMatches = bodyText.match(recurringPriceRegex) ?? [];
+  const rawPriceMatches = recurringMatches.length > 0 ? recurringMatches : bodyText.match(generalPriceRegex) ?? [];
   const priceMentions = Array.from(new Set(rawPriceMatches.map((m) => m.trim()))).slice(0, 12);
-  const tierCardCandidates = $(
-    '[class*="pricing"], [class*="tier"], [class*="plan"], [data-tier], [data-plan]'
-  ).filter((_, el) => {
-    const text = $(el).text();
+  const cardSelector = '[class*="pricing"], [class*="tier"], [class*="plan"], [data-tier], [data-plan]';
+  const tierCardCandidates = $(cardSelector).filter((_, el) => {
+    const $el = $(el);
+    if ($el.find(cardSelector).length >= 2) return false;
+    const text = $el.text();
     return /[$€£]\s?\d+|free|enterprise/i.test(text) && text.length < 1500;
   }).length;
   const estimatedTierCount = tierCardCandidates >= 2 && tierCardCandidates <= 12 ? tierCardCandidates : priceMentions.length;
-  const ctaMatches = $("a, button").toArray().some(
-    (el) => /(get started|start free|try free|sign up|buy now|subscribe|book a demo|request demo|start audit|run )/i.test(
-      $(el).text().trim()
-    )
-  );
+  const ctaPattern = /(get started|start free|try free|sign up|buy now|subscribe|book a demo|request demo|start audit|run |choose |select plan)/i;
+  const ctaElements = $("a, button").toArray().filter((el) => ctaPattern.test($(el).text().trim()));
+  const hasPrimaryCta = ctaElements.length > 0;
+  const hasDeadPlaceholderCta = ctaElements.length > 0 && ctaElements.every((el) => {
+    if (el.tagName?.toLowerCase() !== "a") return false;
+    const href = ($(el).attr("href") || "").trim().toLowerCase();
+    return href === "" || href === "#" || href.startsWith("javascript:void");
+  });
+  const hasBillingToggle = /(monthly|annual|yearly|billed\s+yearly|save\s+\d+%)/i.test(lowerBody);
   const hasTrustMicrocopy = /(no credit card|cancel anytime|free trial|money[- ]back|refund guarantee|open source|no lock-?in)/i.test(
     lowerBody
   );
+  const hasLegalTrustLinks = $("a").toArray().some((el) => {
+    const txt = $(el).text().toLowerCase();
+    const href = ($(el).attr("href") || "").toLowerCase();
+    return /(privacy|terms|refund|cancel|contact|security|dpa)/i.test(`${txt} ${href}`);
+  });
   const hasSocialProof = /(trusted by|customers|case study|testimonial|g2|reviews|used by|\d+\+?\s*(?:teams|companies|developers|users))/i.test(
     lowerBody
   );
+  const hasJsonLd = $('script[type="application/ld+json"]').length > 0;
+  const analyticsChecks = [
+    ["PostHog", /posthog/i],
+    ["GA4/GTM", /googletagmanager|gtag\(/i],
+    ["Plausible", /plausible\.io/i],
+    ["Mixpanel", /mixpanel/i],
+    ["Vercel Analytics", /_vercel\/insights|va\(['"]/i],
+    ["Sentry", /sentry(?:\.io|Browser|_dsn)/i]
+  ];
+  const analyticsProviders = analyticsChecks.filter(([, re]) => re.test(snap.html)).map(([name]) => name);
+  const hasAnalytics = analyticsProviders.length > 0;
+  const probeOriginFile = async (originUrl, suffixPath) => {
+    try {
+      const target = new URL(suffixPath, originUrl).toString();
+      await normalizeAndValidateUrl(target, { allowLocalScans });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      try {
+        const res = await fetch(target, {
+          method: "GET",
+          redirect: "follow",
+          signal: controller.signal,
+          headers: { "User-Agent": "ShipCheck-BusinessAudit/1.0" }
+        });
+        const body = res.status >= 200 && res.status < 300 ? (await res.text()).trim() : "";
+        return res.status >= 200 && res.status < 300 && body.length > 0;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return false;
+    }
+  };
+  const offerOrigin = new URL(snap.url).origin;
+  const [hasRobotsTxt, hasSitemapXml, hasLlmsTxt] = await Promise.all([
+    probeOriginFile(offerOrigin, "/robots.txt"),
+    probeOriginFile(offerOrigin, "/sitemap.xml"),
+    probeOriginFile(offerOrigin, "/llms.txt")
+  ]);
   return {
     url: snap.url,
     status: snap.status,
+    renderedVia: snap.renderedVia,
     h1Text,
     priceMentions,
     estimatedTierCount,
-    hasPrimaryCta: ctaMatches,
+    hasPrimaryCta,
+    hasDeadPlaceholderCta,
+    hasBillingToggle,
     hasTrustMicrocopy,
+    hasLegalTrustLinks,
     hasSocialProof,
+    hasJsonLd,
+    hasAnalytics,
+    analyticsProviders,
+    hasRobotsTxt,
+    hasSitemapXml,
+    hasLlmsTxt,
     htmlHash: sha256Short3(snap.html)
   };
 }
@@ -1149,30 +2447,40 @@ function parseBusinessOfferContent(rawContent, targetLabel) {
     return m?.[1]?.trim() || void 0;
   };
   const offerUrl = pickStr(/(?:offer_?url|url|website)\s*:\s*(https?:\/\/\S+)/i);
+  const ideaQuery = pickStr(/(?:idea_?query|idea|problem|topic)\s*:\s*(.+)/i);
+  const lookbackDays = pickNum(/(?:lookback_?days|days)\s*:\s*(\d+)/i);
+  const stageRaw = pickStr(/stage\s*:\s*(launched|prelaunch|pre-launch|idea|pre-build|prebuild)/i)?.toLowerCase();
+  const stage = stageRaw === "idea" || stageRaw === "pre-build" || stageRaw === "prebuild" ? "idea" : stageRaw === "pre-launch" || stageRaw === "prelaunch" ? "prelaunch" : stageRaw === "launched" ? "launched" : void 0;
   const segmentRaw = pickStr(/segment\s*:\s*(smb|mid_market|enterprise)/i)?.toLowerCase();
-  const priceMonthlyUsd = pickNum(/price(?:_monthly_usd)?\s*:\s*\$?([\d,.]+)/i);
-  const cogsMonthlyUsd = pickNum(/cogs(?:_monthly_usd)?\s*:\s*\$?([\d,.]+)/i);
-  const grossMarginPct = pickNum(/gross_?margin(?:_pct)?\s*:\s*([\d,.]+)%?/i);
-  const ltvUsd = pickNum(/ltv(?:_usd)?\s*:\s*\$?([\d,.]+)/i);
-  const cacUsd = pickNum(/cac(?:_usd)?\s*:\s*\$?([\d,.]+)/i);
-  const paybackMonths = pickNum(/payback(?:_months)?\s*:\s*([\d,.]+)/i);
-  const monthlyChurnPct = pickNum(/(?:monthly_)?churn(?:_pct)?\s*:\s*([\d,.]+)%?/i);
-  const nrrPct = pickNum(/nrr(?:_pct)?\s*:\s*([\d,.]+)%?/i);
-  const paidCommitmentsCount = pickNum(/paid_?commitments\s*:\s*(\d+)/i);
-  const activePayingCustomers = pickNum(/(?:paying_?customers|active_customers)\s*:\s*(\d+)/i);
-  const buyerInterviewsCount = pickNum(/(?:buyer_?interviews|interviews)\s*:\s*(\d+)/i);
-  const waitlistSignupsCount = pickNum(/waitlist(?:_signups)?\s*:\s*(\d+)/i);
-  const primaryChannel = pickStr(/(?:primary_?channel|acquisition_?channel)\s*:\s*(.+)/i);
-  const conversionRatePct = pickNum(/conversion_?rate(?:_pct)?\s*:\s*([\d,.]+)%?/i);
+  const priceMonthlyUsd = pickNum(/price(?:_?monthly(?:_?usd)?)?\s*:\s*\$?([\d,.]+)/i);
+  const cogsMonthlyUsd = pickNum(/cogs(?:_?monthly(?:_?usd)?)?\s*:\s*\$?([\d,.]+)/i);
+  const grossMarginPct = pickNum(/gross_?margin(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
+  const ltvUsd = pickNum(/ltv(?:_?usd)?\s*:\s*\$?([\d,.]+)/i);
+  const cacUsd = pickNum(/cac(?:_?usd)?\s*:\s*\$?([\d,.]+)/i);
+  const paybackMonths = pickNum(/payback(?:_?months)?\s*:\s*([\d,.]+)/i);
+  const monthlyChurnPct = pickNum(/(?:monthly_?)?churn(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
+  const nrrPct = pickNum(/nrr(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
+  const paidCommitmentsCount = pickNum(/paid_?commitments(?:_?count)?\s*:\s*(\d+)/i);
+  const activePayingCustomers = pickNum(/(?:active_?)?(?:paying_?customers|customers)\s*:\s*(\d+)/i);
+  const buyerInterviewsCount = pickNum(/(?:buyer_?)?interviews(?:_?count)?\s*:\s*(\d+)/i);
+  const waitlistSignupsCount = pickNum(/waitlist(?:_?signups(?:_?count)?)?\s*:\s*(\d+)/i);
+  const primaryChannel = pickStr(/(?:primary_?channel|acquisition_?channel|channel)\s*:\s*(.+)/i);
+  const conversionRatePct = pickNum(/(?:landing_?)?conversion(?:_?rate)?(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
   const monthlyVisitors = pickNum(/monthly_?visitors\s*:\s*([\d,.]+)/i);
   const competitorUrls = [];
-  for (const match of trimmed.matchAll(/competitor(?:_url)?\s*:\s*(https?:\/\/\S+)/gi)) {
-    if (match[1]) competitorUrls.push(match[1].trim());
+  for (const lineMatch of trimmed.matchAll(/competitor(?:_?urls?)?\s*:\s*([^\n]+)/gi)) {
+    const rawList = lineMatch[1] || "";
+    for (const urlMatch of rawList.matchAll(/https?:\/\/[^\s,]+/gi)) {
+      competitorUrls.push(urlMatch[0].trim());
+    }
   }
   return {
     targetLabel,
+    ideaQuery,
+    lookbackDays,
     offerUrl,
     offerText: trimmed,
+    stage,
     segment: segmentRaw,
     economics: priceMonthlyUsd !== void 0 || cogsMonthlyUsd !== void 0 || grossMarginPct !== void 0 || ltvUsd !== void 0 || cacUsd !== void 0 || paybackMonths !== void 0 || monthlyChurnPct !== void 0 || nrrPct !== void 0 ? {
       priceMonthlyUsd,
@@ -1204,6 +2512,8 @@ async function runBusinessAudit(input) {
   const benchmarks = input.benchmarks ?? DEFAULT_POLICY_BENCHMARKS;
   const allowLocalScans = Boolean(input.allowLocalScans);
   const segment = input.segment ?? "smb";
+  const stage = input.stage ?? "launched";
+  const safeAuthHeaders = sanitizeAuthHeaders(input.authHeaders);
   const evidence = [];
   const rawFindings = [];
   const checks = [];
@@ -1223,11 +2533,99 @@ async function runBusinessAudit(input) {
       confidence: "medium"
     });
   }
+  let marketSignals = null;
+  if (stage === "idea" || Boolean(input.ideaQuery?.trim())) {
+    const query = input.ideaQuery?.trim() || input.targetLabel;
+    marketSignals = await gatherMarketSignals(query, {
+      lookbackDays: input.lookbackDays ?? 30,
+      allowLocalScans,
+      useBrowserDiscovery: !input.marketSignalFetch,
+      fetchImpl: input.marketSignalFetch
+    });
+    for (const lim of marketSignals.limitations) {
+      limitations.push(lim);
+    }
+    if (marketSignals.sourcesSucceeded.length === 0) {
+      checks.push({
+        id: "biz/market-demand-30d",
+        title: `Live internet demand probe (last ${marketSignals.lookbackDays}d + 12m)`,
+        domain: "business",
+        required: true,
+        status: "unassessed",
+        evidenceIds: [],
+        reason: "Live demand sources (HN, GitHub, Reddit, Google, npm) were unreachable."
+      });
+    } else {
+      const evMarketId = "ev_biz_market_30d";
+      const signalEvidenceIds = [evMarketId];
+      evidence.push({
+        id: evMarketId,
+        kind: "observation",
+        source: "shipcheck-market-signal-engine",
+        capturedAt: marketSignals.capturedAt,
+        locator: marketSignals.topMatches[0]?.url || marketSignals.query,
+        excerpt: `Query="${marketSignals.query}" | ${marketSignals.lookbackDays}d=${marketSignals.signals30d} hits, 12m=${marketSignals.signals365d} hits, painHits=${marketSignals.highIntentPainHits}, ossRepos=${marketSignals.openSourceRepoCount} (top ${marketSignals.topRepoStars}\u2605) | sources=${marketSignals.sourcesSucceeded.join(",")}`,
+        confidence: "high"
+      });
+      marketSignals.topMatches.slice(0, 3).forEach((m, idx) => {
+        const evId = `ev_biz_signal_${idx + 1}`;
+        signalEvidenceIds.push(evId);
+        evidence.push({
+          id: evId,
+          kind: "observation",
+          source: `market-${m.source}`,
+          capturedAt: m.publishedAt || marketSignals.capturedAt,
+          locator: m.url,
+          excerpt: m.title.slice(0, 180),
+          confidence: "medium"
+        });
+      });
+      if (marketSignals.signals30d === 0 && marketSignals.signals365d < 3) {
+        rawFindings.push({
+          id: "f_biz_weak_internet_demand",
+          ruleId: "biz/weak-internet-demand",
+          domain: "business",
+          title: `Sparse internet demand signals for "${marketSignals.query}" (${marketSignals.signals30d} in last ${marketSignals.lookbackDays}d, ${marketSignals.signals365d} in 12m)`,
+          description: "Queried live public forums, code ecosystems, and search feeds with minimal recent pain or workaround activity detected.",
+          severity: "high",
+          confidence: "medium",
+          blocker: false,
+          evidenceIds: signalEvidenceIds,
+          remediation: "Narrow the target pain query, verify exact buyer search language, or run 5+ discovery interviews before writing code.",
+          verificationCriteria: [
+            "Observe active recurring pain threads or buyer commitments before building."
+          ]
+        });
+      } else if (marketSignals.highIntentPainHits === 0 && marketSignals.signals30d > 0) {
+        rawFindings.push({
+          id: "f_biz_low_pain_density",
+          ruleId: "biz/low-pain-signal-density",
+          domain: "business",
+          title: `Discussion volume exists (${marketSignals.signals30d} hits in ${marketSignals.lookbackDays}d) without clear switching/pain complaints`,
+          description: 'Recent hits discuss the topic generally, without explicit "alternative to / looking for / broken / worth paying" buyer pain triggers.',
+          severity: "medium",
+          confidence: "medium",
+          blocker: false,
+          evidenceIds: signalEvidenceIds,
+          remediation: "Confirm whether existing users consider this an urgent paid problem rather than a casual nice-to-have.",
+          verificationCriteria: ["Document concrete pain quotes or switching triggers from 5+ buyers."]
+        });
+      }
+      checks.push({
+        id: "biz/market-demand-30d",
+        title: `Live internet demand probe (last ${marketSignals.lookbackDays}d + 12m)`,
+        domain: "business",
+        required: true,
+        status: "passed",
+        evidenceIds: signalEvidenceIds
+      });
+    }
+  }
   let liveOffer = null;
   let liveOfferError = null;
   if (input.offerUrl) {
     try {
-      liveOffer = await inspectLiveOfferPage(input.offerUrl, allowLocalScans);
+      liveOffer = await inspectLiveOfferPage(input.offerUrl, allowLocalScans, safeAuthHeaders);
       evidence.push({
         id: "ev_live_offer",
         kind: "observation",
@@ -1235,9 +2633,14 @@ async function runBusinessAudit(input) {
         capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
         locator: liveOffer.url,
         artifactHash: liveOffer.htmlHash,
-        excerpt: `HTTP ${liveOffer.status} | H1="${liveOffer.h1Text.slice(0, 80)}" | ${liveOffer.priceMentions.length} price mentions (~${liveOffer.estimatedTierCount} tiers)`,
+        excerpt: `HTTP ${liveOffer.status} (${liveOffer.renderedVia}) | H1="${liveOffer.h1Text.slice(0, 80)}" | ${liveOffer.priceMentions.length} price mentions (~${liveOffer.estimatedTierCount} tiers)${liveOffer.hasBillingToggle ? " | billing toggle" : ""}${liveOffer.hasLegalTrustLinks ? " | legal links" : ""} | GEO=[robots:${liveOffer.hasRobotsTxt},sitemap:${liveOffer.hasSitemapXml},llms:${liveOffer.hasLlmsTxt},jsonld:${liveOffer.hasJsonLd}] | telemetry=${liveOffer.analyticsProviders.join(",") || "none"}`,
         confidence: "high"
       });
+      if (liveOffer.renderedVia === "http" && !liveOffer.h1Text && liveOffer.priceMentions.length === 0) {
+        limitations.push(
+          `Offer URL (${liveOffer.url}) returned empty pricing/heading HTML in static HTTP mode; client-side JavaScript rendering may require Playwright.`
+        );
+      }
     } catch (err) {
       liveOfferError = err instanceof Error ? err.message : "Unable to fetch offer URL";
       limitations.push(`Failed to inspect live offer URL (${input.offerUrl}): ${liveOfferError}`);
@@ -1264,16 +2667,28 @@ async function runBusinessAudit(input) {
   const ltvToCac = econ.ltvUsd !== void 0 && econ.cacUsd !== void 0 && econ.cacUsd > 0 ? Number((econ.ltvUsd / econ.cacUsd).toFixed(2)) : void 0;
   const hasUnitEconomics = econ.grossMarginPct !== void 0 && (ltvToCac !== void 0 || econ.paybackMonths !== void 0);
   if (!hasUnitEconomics) {
-    checks.push({
-      id: "biz/unit-economics",
-      title: "Unit economics & capital efficiency",
-      domain: "business",
-      required: true,
-      status: "unassessed",
-      evidenceIds: [],
-      reason: "Missing grossMarginPct and LTV/CAC or payback metrics. Provide actual unit economics inputs."
-    });
-    limitations.push("Unit economics could not be verified due to missing COGS/margin, LTV, or CAC inputs.");
+    if (stage === "idea") {
+      checks.push({
+        id: "biz/unit-economics",
+        title: "Unit economics & capital efficiency",
+        domain: "business",
+        required: false,
+        status: "not_applicable",
+        evidenceIds: [],
+        reason: "Pre-build idea stage: unit economics marked optional prior to launch."
+      });
+    } else {
+      checks.push({
+        id: "biz/unit-economics",
+        title: "Unit economics & capital efficiency",
+        domain: "business",
+        required: true,
+        status: "unassessed",
+        evidenceIds: [],
+        reason: "Missing grossMarginPct and LTV/CAC or payback metrics. Provide actual unit economics inputs."
+      });
+      limitations.push("Unit economics could not be verified due to missing COGS/margin, LTV, or CAC inputs.");
+    }
   } else {
     const evEconId = "ev_biz_economics";
     evidence.push({
@@ -1405,15 +2820,27 @@ async function runBusinessAudit(input) {
       evidenceIds: [],
       reason: "No buyer interviews, paid commitments, or purchase records provided."
     });
-    checks.push({
-      id: "biz/willingness-to-pay",
-      title: "Demonstrated willingness to pay & offer clarity",
-      domain: "business",
-      required: true,
-      status: "unassessed",
-      evidenceIds: [],
-      reason: "No customer payment or binding LOI evidence supplied."
-    });
+    if (stage === "idea") {
+      checks.push({
+        id: "biz/willingness-to-pay",
+        title: "Demonstrated willingness to pay & offer clarity",
+        domain: "business",
+        required: false,
+        status: "not_applicable",
+        evidenceIds: [],
+        reason: "Pre-build idea stage checks buyer interviews/waitlist & paid market precedent instead of revenue."
+      });
+    } else {
+      checks.push({
+        id: "biz/willingness-to-pay",
+        title: "Demonstrated willingness to pay & offer clarity",
+        domain: "business",
+        required: true,
+        status: "unassessed",
+        evidenceIds: [],
+        reason: "No customer payment or binding LOI evidence supplied."
+      });
+    }
     assumptions.push("Commercial demand and willingness to pay remain unverified without real buyer evidence.");
   } else {
     const evDemandId = "ev_biz_demand";
@@ -1426,7 +2853,7 @@ async function runBusinessAudit(input) {
       excerpt: `Paying/Commitments=${paidCount}, Qualified Interviews=${interviewsCount}, Waitlist=${waitlistCount}${input.demand?.proofNotes ? ` (${input.demand.proofNotes.slice(0, 80)})` : ""}`,
       confidence: paidCount > 0 ? "high" : "low"
     });
-    const demandPassed = paidCount >= benchmarks.business.demandProof.minPaidCommitmentsOrCustomers || interviewsCount >= benchmarks.business.demandProof.minQualifiedInterviews;
+    const demandPassed = paidCount >= benchmarks.business.demandProof.minPaidCommitmentsOrCustomers || interviewsCount >= benchmarks.business.demandProof.minQualifiedInterviews || stage === "idea" && waitlistCount >= 10;
     if (!demandPassed) {
       rawFindings.push({
         id: "f_biz_weak_demand",
@@ -1461,6 +2888,39 @@ async function runBusinessAudit(input) {
         required: true,
         status: "passed",
         evidenceIds: liveOffer ? [evDemandId, "ev_live_offer"] : [evDemandId]
+      });
+    } else if (stage === "idea") {
+      checks.push({
+        id: "biz/willingness-to-pay",
+        title: "Demonstrated willingness to pay & offer clarity",
+        domain: "business",
+        required: false,
+        status: "not_applicable",
+        evidenceIds: [],
+        reason: "Pre-build idea stage: awaiting paid market precedent & discovery validation."
+      });
+    } else if (stage === "prelaunch") {
+      rawFindings.push({
+        id: "f_biz_prelaunch_no_wtp",
+        ruleId: "biz/prelaunch-no-paid-validation",
+        domain: "business",
+        title: "Pre-launch offer has 0 paid commitments yet",
+        description: "Acceptable during discovery/pre-launch offer validation, but pricing power remains unverified until a buyer pays or signs a paid pilot.",
+        severity: "medium",
+        confidence: "high",
+        blocker: false,
+        evidenceIds: [evDemandId],
+        remediation: "Convert top waitlist/interview leads with a refundable deposit or paid pilot offer.",
+        verificationCriteria: ["Record >= 1 paid commitment before switching stage to launched."]
+      });
+      checks.push({
+        id: "biz/willingness-to-pay",
+        title: "Demonstrated willingness to pay & offer clarity",
+        domain: "business",
+        required: true,
+        status: "unassessed",
+        evidenceIds: [],
+        reason: "Pre-launch mode: awaiting first paid pilot or customer charge."
       });
     } else {
       rawFindings.push({
@@ -1531,6 +2991,20 @@ async function runBusinessAudit(input) {
           remediation: "Add a clear primary CTA button above the fold and adjacent to each pricing tier.",
           verificationCriteria: ["Verify primary conversion CTA renders above the fold on desktop and mobile."]
         });
+      } else if (liveOffer.hasDeadPlaceholderCta) {
+        rawFindings.push({
+          id: "f_biz_dead_cta",
+          ruleId: "biz/dead-conversion-cta",
+          domain: "business",
+          title: "Primary CTA uses empty or placeholder href (#)",
+          description: 'Conversion links resolve to "#" or empty href without navigating to signup or checkout.',
+          severity: "high",
+          confidence: "high",
+          blocker: false,
+          evidenceIds: ["ev_live_offer"],
+          remediation: "Wire primary CTA links to a working signup, checkout, or booking destination.",
+          verificationCriteria: ["Verify primary CTA navigates cleanly to signup/checkout."]
+        });
       }
       if (benchmarks.business.pricingPage.requireTrustMicrocopy && !liveOffer.hasTrustMicrocopy) {
         rawFindings.push({
@@ -1545,6 +3019,21 @@ async function runBusinessAudit(input) {
           evidenceIds: ["ev_live_offer"],
           remediation: "State commitment/cancellation terms clearly beside primary signup/checkout buttons.",
           verificationCriteria: ["Add transparent billing/cancellation microcopy adjacent to primary CTA."]
+        });
+      }
+      if (!liveOffer.hasLegalTrustLinks) {
+        rawFindings.push({
+          id: "f_biz_missing_legal_links",
+          ruleId: "biz/missing-legal-trust-links",
+          domain: "business",
+          title: "No Privacy, Terms, Refund, or Contact links detected on offer page",
+          description: "Commercial checkout/pricing pages build buyer trust when Terms, Privacy, and Contact/Refund policies are linked in the footer.",
+          severity: "info",
+          confidence: "medium",
+          blocker: false,
+          evidenceIds: ["ev_live_offer"],
+          remediation: "Include clear Privacy Policy, Terms of Service, and support contact links on the landing/pricing footer.",
+          verificationCriteria: ["Confirm Privacy, Terms, and Contact links return HTTP 200."]
         });
       }
       if (!liveOffer.h1Text || liveOffer.h1Text.length < 10) {
@@ -1562,13 +3051,52 @@ async function runBusinessAudit(input) {
           verificationCriteria: ["Confirm offer page renders one clear <h1> heading above the fold."]
         });
       }
+      if (!liveOffer.hasLlmsTxt || !liveOffer.hasJsonLd || !liveOffer.hasRobotsTxt || !liveOffer.hasSitemapXml) {
+        const missingGeo = [];
+        if (!liveOffer.hasRobotsTxt) missingGeo.push("/robots.txt");
+        if (!liveOffer.hasSitemapXml) missingGeo.push("/sitemap.xml");
+        if (!liveOffer.hasLlmsTxt) missingGeo.push("/llms.txt");
+        if (!liveOffer.hasJsonLd) missingGeo.push("JSON-LD schema");
+        rawFindings.push({
+          id: "f_biz_missing_geo",
+          ruleId: "biz/missing-geo-discovery",
+          domain: "business",
+          title: `Missing search / AI discovery signals (${missingGeo.join(", ")})`,
+          description: `Live domain probe found missing discovery artifacts (${missingGeo.join(", ")}), limiting organic SEO and LLM citation visibility.`,
+          severity: "info",
+          confidence: "high",
+          blocker: false,
+          evidenceIds: ["ev_live_offer"],
+          remediation: "Publish robots.txt, sitemap.xml, /llms.txt summary, and SoftwareApplication/Offer JSON-LD structured data.",
+          verificationCriteria: ["Confirm /robots.txt, /sitemap.xml, and /llms.txt return HTTP 200 with valid content."]
+        });
+      }
+      if (!liveOffer.hasAnalytics) {
+        rawFindings.push({
+          id: "f_biz_missing_analytics",
+          ruleId: "biz/missing-conversion-analytics",
+          domain: "business",
+          title: "No conversion analytics or client error telemetry detected on offer page",
+          description: "Did not detect standard product/funnel telemetry snippets (PostHog, GA4/GTM, Plausible, Mixpanel, Vercel Analytics, or Sentry) in rendered HTML.",
+          severity: "info",
+          confidence: "medium",
+          blocker: false,
+          evidenceIds: ["ev_live_offer"],
+          remediation: "Instrument funnel conversion events and runtime error tracking before scaling paid acquisition.",
+          verificationCriteria: ["Verify funnel telemetry fires on pricing view and primary CTA click."]
+        });
+      }
     }
   }
   const compEvidenceIds = [];
+  let paidCompetitorCount = 0;
   if (input.competitors && input.competitors.length > 0) {
     input.competitors.forEach((comp, idx) => {
       const evId = `ev_comp_input_${idx + 1}`;
       compEvidenceIds.push(evId);
+      if (comp.priceLabel && /[$€£]\s?\d+|paid|month|year/i.test(comp.priceLabel)) {
+        paidCompetitorCount += 1;
+      }
       evidence.push({
         id: evId,
         kind: "user_input",
@@ -1580,14 +3108,22 @@ async function runBusinessAudit(input) {
       });
     });
   }
-  if (input.competitorUrls && input.competitorUrls.length > 0) {
-    const urls = input.competitorUrls.slice(0, 5);
-    for (let i = 0; i < urls.length; i += 1) {
-      const compUrl = urls[i];
+  const combinedCompUrls = Array.from(
+    /* @__PURE__ */ new Set([
+      ...input.competitorUrls ?? [],
+      ...stage === "idea" && marketSignals ? marketSignals.discoveredCommercialUrls : []
+    ])
+  ).slice(0, 5);
+  if (combinedCompUrls.length > 0) {
+    for (let i = 0; i < combinedCompUrls.length; i += 1) {
+      const compUrl = combinedCompUrls[i];
       try {
         const compSnap = await inspectLiveOfferPage(compUrl, allowLocalScans);
         const evId = `ev_comp_live_${i + 1}`;
         compEvidenceIds.push(evId);
+        if (compSnap.priceMentions.length > 0 || compSnap.estimatedTierCount >= 2) {
+          paidCompetitorCount += 1;
+        }
         evidence.push({
           id: evId,
           kind: "observation",
@@ -1595,7 +3131,7 @@ async function runBusinessAudit(input) {
           capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
           locator: compSnap.url,
           artifactHash: compSnap.htmlHash,
-          excerpt: `HTTP ${compSnap.status} | "${compSnap.h1Text.slice(0, 60)}" | Prices: ${compSnap.priceMentions.slice(0, 4).join(", ") || "none detected"}`,
+          excerpt: `HTTP ${compSnap.status} (${compSnap.renderedVia}) | "${compSnap.h1Text.slice(0, 60)}" | Prices: ${compSnap.priceMentions.slice(0, 4).join(", ") || "none detected"}`,
           confidence: "high"
         });
       } catch (err) {
@@ -1603,6 +3139,27 @@ async function runBusinessAudit(input) {
           `Competitor URL probe failed (${compUrl}): ${err instanceof Error ? err.message : "fetch error"}`
         );
       }
+    }
+  }
+  if (stage === "idea" && marketSignals && marketSignals.sourcesSucceeded.length > 0 && paidCompetitorCount === 0) {
+    const fallbackEvId = compEvidenceIds[0] ?? "ev_biz_market_30d";
+    rawFindings.push({
+      id: "f_biz_no_paid_precedent",
+      ruleId: "biz/no-paid-precedent",
+      domain: "business",
+      title: "No paid incumbent pricing observed for this problem space",
+      description: `Found ${marketSignals.openSourceRepoCount} open-source repo(s) and ${combinedCompUrls.length} probed candidate URL(s), with 0 confirmed paid pricing tiers.`,
+      severity: "high",
+      confidence: "medium",
+      blocker: false,
+      evidenceIds: [fallbackEvId],
+      remediation: "Verify that buyers pay for a managed/hosted or workflow-integrated alternative instead of using free open-source tools before building.",
+      verificationCriteria: [
+        "Supply >= 1 live paid competitor pricing URL or >= 1 paid buyer commitment/LOI."
+      ]
+    });
+    if (compEvidenceIds.length === 0) {
+      compEvidenceIds.push("ev_biz_market_30d");
     }
   }
   if (compEvidenceIds.length === 0) {
@@ -1626,7 +3183,8 @@ async function runBusinessAudit(input) {
     });
   }
   const acq = input.acquisition;
-  if (!acq?.primaryChannel || acq.conversionRatePct === void 0 && acq.monthlyVisitors === void 0 && !acq.measurableCacEvidence) {
+  const hasIdeaChannelOnly = stage === "idea" && Boolean(acq?.primaryChannel?.trim());
+  if (!acq?.primaryChannel || !hasIdeaChannelOnly && acq.conversionRatePct === void 0 && acq.monthlyVisitors === void 0 && !acq.measurableCacEvidence) {
     checks.push({
       id: "biz/acquisition-channel",
       title: "Measurable buyer acquisition channel",
@@ -1645,7 +3203,7 @@ async function runBusinessAudit(input) {
       capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
       locator: acq.primaryChannel,
       excerpt: `Channel=${acq.primaryChannel}${acq.monthlyVisitors !== void 0 ? `, Visitors/mo=${acq.monthlyVisitors}` : ""}${acq.conversionRatePct !== void 0 ? `, Conv=${acq.conversionRatePct}%` : ""}`,
-      confidence: "medium"
+      confidence: hasIdeaChannelOnly ? "low" : "medium"
     });
     const zeroConversion = acq.conversionRatePct !== void 0 && acq.conversionRatePct <= 0;
     if (zeroConversion) {
@@ -1853,13 +3411,18 @@ function calculateScore(issues, passedChecks = [], screenshots = [], options = {
         totalCategories: ALL_CATEGORIES.length,
         unassessedCategories
       },
-      ...screenshots.length > 0 ? { screenshots } : {}
+      ...screenshots.length > 0 ? { screenshots } : {},
+      ...options.webVitals ? { webVitals: options.webVitals } : {},
+      ...options.mediaSummary ? { mediaSummary: options.mediaSummary } : {},
+      ...options.linkSummary ? { linkSummary: options.linkSummary } : {},
+      ...options.a11ySummary ? { a11ySummary: options.a11ySummary } : {},
+      ...options.authHeaderNamesUsed && options.authHeaderNamesUsed.length > 0 ? { authHeaderNamesUsed: options.authHeaderNamesUsed } : {}
     }
   };
 }
 
 // backend/src/scanner/playwrightEngine.ts
-import { chromium } from "playwright";
+import { chromium as chromium4 } from "playwright";
 
 // backend/src/scanner/checks.ts
 function maskSecret(raw) {
@@ -2058,6 +3621,562 @@ function auditSecurityHeaders(headers, pageUrl) {
   return issues;
 }
 
+// backend/src/scanner/mediaProbe.ts
+var SAFE_REDIRECT_STATUSES = /* @__PURE__ */ new Set([301, 302, 303, 307, 308]);
+function sameOriginHeaders(url, targetOrigin, authHeaders) {
+  const base = {
+    "User-Agent": "ShipCheckBot/1.0 (+https://shipcheck.dev)"
+  };
+  if (!authHeaders) return base;
+  try {
+    if (new URL(url).origin === targetOrigin) {
+      return { ...authHeaders, ...base };
+    }
+  } catch {
+  }
+  return base;
+}
+async function safeProbeFetch(url, options) {
+  const maxRedirects = options.maxRedirects ?? 3;
+  let currentUrl = url;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    await normalizeAndValidateUrl(currentUrl, { allowLocalScans: options.allowLocalScans });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 6e3);
+    try {
+      const response = await fetch(currentUrl, {
+        method: options.method ?? "HEAD",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          ...sameOriginHeaders(currentUrl, options.targetOrigin, options.authHeaders),
+          ...options.headers ?? {}
+        }
+      });
+      if (SAFE_REDIRECT_STATUSES.has(response.status)) {
+        try {
+          await response.body?.cancel();
+        } catch {
+        }
+        const location = response.headers.get("location");
+        if (!location) {
+          return { response, finalUrl: currentUrl };
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      return { response, finalUrl: currentUrl };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error("Too many redirects");
+}
+async function readBoundedText(response, maxBytes = 65536) {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - total;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+      if (value.byteLength > remaining) break;
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+function isStreamManifestUrl(url, contentType) {
+  const lowerUrl = url.split("?")[0].toLowerCase();
+  const lowerType = (contentType || "").toLowerCase();
+  if (lowerUrl.endsWith(".m3u8") || lowerType.includes("mpegurl")) return "hls";
+  if (lowerUrl.endsWith(".mpd") || lowerType.includes("dash+xml")) return "dash";
+  return null;
+}
+async function inspectMediaCandidate(candidate, pageUrl, options) {
+  const issues = [];
+  const warnings = [];
+  let resolvedKind = isStreamManifestUrl(candidate.src || "", candidate.declaredType) ? "stream" : candidate.kind;
+  if (!candidate.src || candidate.src.startsWith("blob:") || candidate.src.startsWith("data:")) {
+    const playable2 = candidate.src.startsWith("blob:") || candidate.src.startsWith("data:") ? !candidate.mediaError : false;
+    const item = {
+      kind: resolvedKind,
+      src: candidate.src || "(empty)",
+      pageUrl,
+      status: null,
+      contentType: candidate.declaredType ?? null,
+      acceptRanges: false,
+      corsAllowed: null,
+      hasControls: candidate.hasControls,
+      autoplay: candidate.autoplay,
+      muted: candidate.muted,
+      hasCaptions: candidate.hasCaptions,
+      posterUrl: candidate.posterUrl ?? null,
+      posterOk: null,
+      readyState: candidate.readyState ?? null,
+      networkState: candidate.networkState ?? null,
+      mediaError: candidate.mediaError ?? (!candidate.src ? "Missing media src" : null),
+      videoWidth: candidate.videoWidth ?? null,
+      videoHeight: candidate.videoHeight ?? null,
+      durationSec: candidate.durationSec ?? null,
+      playable: playable2,
+      warnings
+    };
+    if (!candidate.src) {
+      issues.push({
+        category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+        severity: "CRITICAL" /* CRITICAL */,
+        title: `<${candidate.kind}> element has no playable source URL`,
+        description: `Found a <${candidate.kind}> element on ${pageUrl} with no src or <source> attribute.`,
+        remediation: `Provide a valid src or child <source src="..." type="..."> element on <${candidate.kind}>.`,
+        pageUrl,
+        evidence: { ruleId: "media/missing-source", confidence: "high", isBlocker: true, kind: candidate.kind }
+      });
+    } else if (candidate.mediaError) {
+      issues.push({
+        category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+        severity: "CRITICAL" /* CRITICAL */,
+        title: `${candidate.kind.toUpperCase()} playback failed (${candidate.mediaError})`,
+        description: `Browser media element failed to decode/load stream "${candidate.src}": ${candidate.mediaError}.`,
+        remediation: "Verify codec compatibility (H.264/AAC or VP9/Opus), MediaSource segments, and network responses.",
+        pageUrl,
+        evidence: { ruleId: "media/playback-error", confidence: "high", isBlocker: true, src: candidate.src, mediaError: candidate.mediaError }
+      });
+    }
+    return { item, issues };
+  }
+  let resolvedSrc = candidate.src;
+  try {
+    resolvedSrc = new URL(candidate.src, pageUrl).toString();
+  } catch {
+    warnings.push("Malformed media URL");
+  }
+  let status = null;
+  let contentType = candidate.declaredType ?? null;
+  let acceptRanges = false;
+  let corsAllowed = null;
+  let posterOk = null;
+  let playable = true;
+  try {
+    let probe = await safeProbeFetch(resolvedSrc, {
+      ...options,
+      method: "HEAD",
+      timeoutMs: 6e3
+    });
+    if (probe.response.status === 405 || probe.response.status === 501 || probe.response.status === 403) {
+      try {
+        await probe.response.body?.cancel();
+      } catch {
+      }
+      probe = await safeProbeFetch(resolvedSrc, {
+        ...options,
+        method: "GET",
+        headers: { Range: "bytes=0-2047" },
+        timeoutMs: 6e3
+      });
+    }
+    status = probe.response.status;
+    contentType = probe.response.headers.get("content-type") || contentType;
+    const rangeHeader = (probe.response.headers.get("accept-ranges") || "").toLowerCase();
+    acceptRanges = rangeHeader.includes("bytes") || status === 206;
+    const srcOrigin = new URL(probe.finalUrl).origin;
+    if (srcOrigin !== options.targetOrigin) {
+      const acao = probe.response.headers.get("access-control-allow-origin");
+      corsAllowed = acao === "*" || acao === options.targetOrigin;
+    } else {
+      corsAllowed = true;
+    }
+    const streamKind = isStreamManifestUrl(probe.finalUrl, contentType);
+    if (streamKind) {
+      resolvedKind = "stream";
+    }
+    let manifestBody = "";
+    if (streamKind && status < 400) {
+      if (probe.response.body) {
+        manifestBody = await readBoundedText(probe.response, 32768);
+      }
+      if (!manifestBody) {
+        const getManifest = await safeProbeFetch(probe.finalUrl, {
+          ...options,
+          method: "GET",
+          timeoutMs: 6e3
+        });
+        manifestBody = await readBoundedText(getManifest.response, 32768);
+      }
+    } else {
+      try {
+        await probe.response.body?.cancel();
+      } catch {
+      }
+    }
+    if (status >= 400) {
+      playable = false;
+      issues.push({
+        category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+        severity: "CRITICAL" /* CRITICAL */,
+        title: `Broken ${candidate.kind} asset (HTTP ${status})`,
+        description: `Media resource "${probe.finalUrl}" returned HTTP ${status}.`,
+        remediation: "Verify the media file/CDN URL exists, signed URLs have not expired, and public/CORS policies allow playback.",
+        pageUrl,
+        evidence: { ruleId: "media/http-error", confidence: "high", isBlocker: true, status, src: probe.finalUrl }
+      });
+    } else if (contentType && contentType.toLowerCase().includes("text/html")) {
+      playable = false;
+      issues.push({
+        category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+        severity: "CRITICAL" /* CRITICAL */,
+        title: `Media URL returned HTML instead of audio/video stream`,
+        description: `"${probe.finalUrl}" responded with Content-Type "${contentType}" (commonly an SPA fallback 404 rewrite).`,
+        remediation: "Ensure your media file exists in public assets or CDN storage rather than hitting the SPA fallback route.",
+        pageUrl,
+        evidence: { ruleId: "media/html-masking-404", confidence: "high", isBlocker: true, contentType, src: probe.finalUrl }
+      });
+    } else if (streamKind === "hls") {
+      if (!manifestBody.includes("#EXTM3U")) {
+        playable = false;
+        issues.push({
+          category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+          severity: "CRITICAL" /* CRITICAL */,
+          title: "Invalid HLS (.m3u8) manifest",
+          description: `HLS playlist "${probe.finalUrl}" does not begin with valid #EXTM3U header.`,
+          remediation: "Ensure the packager outputs a valid HLS M3U8 playlist with Content-Type application/vnd.apple.mpegurl.",
+          pageUrl,
+          evidence: { ruleId: "media/invalid-hls-manifest", confidence: "high", isBlocker: true, src: probe.finalUrl }
+        });
+      } else {
+        const segmentLine = manifestBody.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0 && !l.startsWith("#"));
+        if (segmentLine) {
+          try {
+            const segUrl = new URL(segmentLine, probe.finalUrl).toString();
+            const segProbe = await safeProbeFetch(segUrl, {
+              ...options,
+              method: "HEAD",
+              timeoutMs: 5e3
+            });
+            try {
+              await segProbe.response.body?.cancel();
+            } catch {
+            }
+            if (segProbe.response.status >= 400) {
+              playable = false;
+              issues.push({
+                category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+                severity: "CRITICAL" /* CRITICAL */,
+                title: `HLS stream segment unreachable (HTTP ${segProbe.response.status})`,
+                description: `Playlist "${probe.finalUrl}" loaded, but segment/variant "${segUrl}" returned HTTP ${segProbe.response.status}.`,
+                remediation: "Verify all transcoded HLS segments and variant playlists are uploaded and publicly readable.",
+                pageUrl,
+                evidence: { ruleId: "media/broken-hls-segment", confidence: "high", isBlocker: true, manifest: probe.finalUrl, segment: segUrl, status: segProbe.response.status }
+              });
+            }
+          } catch (segErr) {
+            warnings.push(`Segment probe skipped: ${segErr instanceof Error ? segErr.message : "unreachable"}`);
+          }
+        }
+      }
+    } else if (streamKind === "dash" && !manifestBody.includes("<MPD")) {
+      playable = false;
+      issues.push({
+        category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+        severity: "CRITICAL" /* CRITICAL */,
+        title: "Invalid MPEG-DASH (.mpd) manifest",
+        description: `DASH manifest "${probe.finalUrl}" is missing an <MPD> root descriptor.`,
+        remediation: "Verify DASH segmenter output and Content-Type application/dash+xml.",
+        pageUrl,
+        evidence: { ruleId: "media/invalid-dash-manifest", confidence: "high", isBlocker: true, src: probe.finalUrl }
+      });
+    } else if ((candidate.kind === "video" || candidate.kind === "audio") && !streamKind && !acceptRanges && status === 200) {
+      warnings.push("Server did not advertise Accept-Ranges: bytes (Safari/iOS seeking may fail)");
+      issues.push({
+        category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+        severity: "WARNING" /* WARNING */,
+        title: `Media server missing byte-range support (Accept-Ranges: bytes)`,
+        description: `"${probe.finalUrl}" returned HTTP 200 without Accept-Ranges: bytes. iOS Safari and timeline scrubbing often fail without 206 Partial Content support.`,
+        remediation: "Serve video/audio from a CDN or storage server that supports HTTP Range requests (206 Partial Content).",
+        pageUrl,
+        evidence: { ruleId: "media/missing-byte-ranges", confidence: "medium", src: probe.finalUrl }
+      });
+    }
+    if (corsAllowed === false && (candidate.crossOriginAttr || streamKind)) {
+      warnings.push("Cross-origin media lacks Access-Control-Allow-Origin");
+      issues.push({
+        category: "NETWORK" /* NETWORK */,
+        severity: "CRITICAL" /* CRITICAL */,
+        title: "Cross-origin media/stream blocked by missing CORS header",
+        description: `Cross-origin media "${probe.finalUrl}" lacks Access-Control-Allow-Origin for ${options.targetOrigin}, breaking HLS.js, WebAudio, or <canvas> extraction.`,
+        remediation: "Add Access-Control-Allow-Origin header on the media CDN/bucket for your app origin.",
+        pageUrl,
+        evidence: { ruleId: "media/cors-blocked", confidence: "high", isBlocker: true, src: probe.finalUrl }
+      });
+    }
+  } catch (err) {
+    playable = false;
+    issues.push({
+      category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+      severity: "WARNING" /* WARNING */,
+      title: `Media URL unreachable (${candidate.kind})`,
+      description: `Could not probe media source "${resolvedSrc}": ${err instanceof Error ? err.message : String(err)}`,
+      remediation: "Confirm DNS, TLS certificate, SSRF/public accessibility, and signed URL validity.",
+      pageUrl,
+      evidence: { ruleId: "media/probe-failed", confidence: "medium", src: resolvedSrc }
+    });
+  }
+  if (candidate.mediaError) {
+    playable = false;
+    issues.push({
+      category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+      severity: "CRITICAL" /* CRITICAL */,
+      title: `Browser ${candidate.kind} playback error: ${candidate.mediaError}`,
+      description: `<${candidate.kind}> failed inside Chromium (${candidate.mediaError}) for "${resolvedSrc}".`,
+      remediation: "Transcode to standard web codecs (H.264/AAC MP4 or VP9/Opus WebM) and verify CORS/stream headers.",
+      pageUrl,
+      evidence: { ruleId: "media/playback-error", confidence: "high", isBlocker: true, src: resolvedSrc, mediaError: candidate.mediaError }
+    });
+  } else if (candidate.kind === "video" && typeof candidate.readyState === "number" && candidate.readyState >= 1 && candidate.videoWidth === 0 && candidate.videoHeight === 0) {
+    warnings.push("Video decoded with 0\xD70 dimensions (unsupported video codec or audio-only track)");
+    issues.push({
+      category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+      severity: "WARNING" /* WARNING */,
+      title: "Video element has 0\xD70 video dimensions",
+      description: `<video src="${resolvedSrc}"> loaded metadata with 0\xD70 resolution, indicating an unsupported video codec (e.g. HEVC/ProRes in Chromium) or missing video track.`,
+      remediation: "Re-encode video with H.264 (avc1) or VP9/AV1 so browsers render video frames reliably.",
+      pageUrl,
+      evidence: { ruleId: "media/zero-dimension-video", confidence: "medium", src: resolvedSrc }
+    });
+  }
+  if (candidate.autoplay && !candidate.muted) {
+    warnings.push("Autoplay without muted attribute is blocked by modern browsers");
+    issues.push({
+      category: "CONSOLE" /* CONSOLE */,
+      severity: "WARNING" /* WARNING */,
+      title: `<${candidate.kind}> uses autoplay without muted (blocked by browser policy)`,
+      description: `Unmuted autoplay on "${resolvedSrc}" triggers NotAllowedError / silent playback failure in Chrome, Safari, and Firefox.`,
+      remediation: "Add muted playsinline to autoplay background videos, or trigger playback explicitly from a user click.",
+      pageUrl,
+      evidence: { ruleId: "media/autoplay-unmuted-trap", confidence: "high", src: resolvedSrc }
+    });
+  }
+  if ((candidate.kind === "video" || candidate.kind === "audio") && !candidate.autoplay && !candidate.hasControls) {
+    warnings.push("Missing native controls on non-autoplay media");
+    issues.push({
+      category: "MOBILE" /* MOBILE */,
+      severity: "INFO" /* INFO */,
+      title: `<${candidate.kind}> lacks controls attribute`,
+      description: `Non-autoplay <${candidate.kind}> "${resolvedSrc}" has no native controls attribute (ensure custom accessible play/pause controls exist).`,
+      remediation: "Add controls attribute or verify accessible keyboard/ARIA custom media controls.",
+      pageUrl,
+      evidence: { ruleId: "media/missing-controls", confidence: "medium", src: resolvedSrc }
+    });
+  }
+  if (candidate.kind === "video" && !candidate.muted && candidate.hasCaptions === false) {
+    warnings.push('Missing <track kind="captions"> for spoken/audio video');
+    issues.push({
+      category: "SEO" /* SEO */,
+      severity: "INFO" /* INFO */,
+      title: 'Video missing <track kind="captions"> for accessibility',
+      description: `Unmuted <video> "${resolvedSrc}" has no caption/subtitle <track> element.`,
+      remediation: 'Include <track kind="captions" src="captions.vtt" srclang="en" label="English"> inside <video>.',
+      pageUrl,
+      evidence: { ruleId: "media/missing-captions", confidence: "high", src: resolvedSrc }
+    });
+  }
+  if (candidate.posterUrl) {
+    try {
+      const posterResolved = new URL(candidate.posterUrl, pageUrl).toString();
+      const posterProbe = await safeProbeFetch(posterResolved, {
+        ...options,
+        method: "HEAD",
+        timeoutMs: 4e3
+      });
+      try {
+        await posterProbe.response.body?.cancel();
+      } catch {
+      }
+      posterOk = posterProbe.response.status < 400;
+      if (!posterOk) {
+        issues.push({
+          category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+          severity: "WARNING" /* WARNING */,
+          title: `Broken video poster image (HTTP ${posterProbe.response.status})`,
+          description: `Poster URL "${posterResolved}" on <video> returned HTTP ${posterProbe.response.status}.`,
+          remediation: "Fix the poster image path so viewers see a crisp thumbnail before playback starts.",
+          pageUrl,
+          evidence: { ruleId: "media/broken-poster", confidence: "high", posterUrl: posterResolved, status: posterProbe.response.status }
+        });
+      }
+    } catch {
+      posterOk = false;
+    }
+  }
+  return {
+    item: {
+      kind: resolvedKind,
+      src: resolvedSrc,
+      pageUrl,
+      status,
+      contentType,
+      acceptRanges,
+      corsAllowed,
+      hasControls: candidate.hasControls,
+      autoplay: candidate.autoplay,
+      muted: candidate.muted,
+      hasCaptions: candidate.hasCaptions,
+      posterUrl: candidate.posterUrl ?? null,
+      posterOk,
+      readyState: candidate.readyState ?? null,
+      networkState: candidate.networkState ?? null,
+      mediaError: candidate.mediaError ?? null,
+      videoWidth: candidate.videoWidth ?? null,
+      videoHeight: candidate.videoHeight ?? null,
+      durationSec: candidate.durationSec ?? null,
+      playable,
+      warnings
+    },
+    issues
+  };
+}
+async function probeLinksBatch(candidates, options) {
+  const limit = options.limit ?? 14;
+  const deduped = /* @__PURE__ */ new Map();
+  for (const item of candidates) {
+    if (deduped.size >= limit) break;
+    try {
+      const parsed = new URL(item.url, item.sourcePage);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      parsed.hash = "";
+      const norm = parsed.toString();
+      if (!deduped.has(norm)) {
+        deduped.set(norm, item.sourcePage);
+      }
+    } catch {
+    }
+  }
+  const entries = Array.from(deduped.entries());
+  const brokenLinks = [];
+  const issues = [];
+  let checkedCount = 0;
+  const CONCURRENCY = 4;
+  for (let i = 0; i < entries.length; i += CONCURRENCY) {
+    const batch = entries.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      batch.map(async ([linkUrl, sourcePage]) => {
+        const internal = new URL(linkUrl).origin === options.targetOrigin;
+        try {
+          let res = await safeProbeFetch(linkUrl, {
+            ...options,
+            method: "HEAD",
+            timeoutMs: 4500
+          });
+          if (res.response.status === 405 || res.response.status === 501) {
+            try {
+              await res.response.body?.cancel();
+            } catch {
+            }
+            res = await safeProbeFetch(linkUrl, {
+              ...options,
+              method: "GET",
+              timeoutMs: 4500
+            });
+          }
+          try {
+            await res.response.body?.cancel();
+          } catch {
+          }
+          checkedCount += 1;
+          const status = res.response.status;
+          const isExternalBotBlock = !internal && (status === 403 || status === 429 || status === 999);
+          if (status >= 400 && !isExternalBotBlock) {
+            brokenLinks.push({ url: linkUrl, status, sourcePage, internal });
+            issues.push({
+              category: "NETWORK" /* NETWORK */,
+              severity: internal && status >= 400 ? "CRITICAL" /* CRITICAL */ : "WARNING" /* WARNING */,
+              title: `Broken ${internal ? "internal" : "external"} link (HTTP ${status})`,
+              description: `Link "${linkUrl}" referenced on ${sourcePage} returned HTTP ${status}.`,
+              remediation: internal ? "Fix the dead internal route or update the href target before shipping." : "Update or remove the broken outbound hyperlink.",
+              pageUrl: sourcePage,
+              evidence: {
+                ruleId: "network/broken-link",
+                confidence: internal ? "high" : "medium",
+                isBlocker: internal && (status === 404 || status >= 500),
+                href: linkUrl,
+                status,
+                internal
+              }
+            });
+          }
+        } catch {
+          checkedCount += 1;
+          brokenLinks.push({ url: linkUrl, status: null, sourcePage, internal });
+          if (internal) {
+            issues.push({
+              category: "NETWORK" /* NETWORK */,
+              severity: "WARNING" /* WARNING */,
+              title: `Unreachable internal link`,
+              description: `Internal link "${linkUrl}" referenced on ${sourcePage} could not be reached.`,
+              remediation: "Verify route availability and server health.",
+              pageUrl: sourcePage,
+              evidence: { ruleId: "network/broken-link", confidence: "medium", href: linkUrl, internal }
+            });
+          }
+        }
+      })
+    );
+  }
+  return { checkedCount, brokenLinks, issues };
+}
+async function probeRobotsAndSitemap(origin, options) {
+  let hasRobotsTxt = null;
+  let hasSitemapXml = null;
+  await Promise.all([
+    (async () => {
+      try {
+        const res = await safeProbeFetch(`${origin}/robots.txt`, {
+          ...options,
+          method: "GET",
+          timeoutMs: 3e3
+        });
+        const ct = (res.response.headers.get("content-type") || "").toLowerCase();
+        await res.response.body?.cancel().catch(() => {
+        });
+        hasRobotsTxt = res.response.status === 200 && !ct.includes("text/html");
+      } catch {
+        hasRobotsTxt = false;
+      }
+    })(),
+    (async () => {
+      try {
+        const res = await safeProbeFetch(`${origin}/sitemap.xml`, {
+          ...options,
+          method: "GET",
+          timeoutMs: 3e3
+        });
+        const ct = (res.response.headers.get("content-type") || "").toLowerCase();
+        await res.response.body?.cancel().catch(() => {
+        });
+        hasSitemapXml = res.response.status === 200 && !ct.includes("text/html");
+      } catch {
+        hasSitemapXml = false;
+      }
+    })()
+  ]);
+  return { hasRobotsTxt, hasSitemapXml };
+}
+
 // backend/src/scanner/playwrightEngine.ts
 var PlaywrightLaunchError = class extends Error {
   constructor(message, cause) {
@@ -2084,18 +4203,21 @@ async function captureCompactScreenshot(page) {
 }
 async function runPlaywrightAudit(targetUrl, options = {}) {
   const maxPages = options.maxPages ?? (Number(process.env.MAX_PAGES_PER_SCAN) || DEFAULT_MAX_PAGES);
+  const probeMedia = options.probeMedia !== false;
   let browser;
   const remoteWs = process.env.BROWSER_WS_ENDPOINT?.trim();
   try {
     if (remoteWs) {
       try {
-        browser = await chromium.connectOverCDP(remoteWs);
+        browser = await chromium4.connectOverCDP(remoteWs);
       } catch {
-        browser = await chromium.connect(remoteWs);
+        browser = await chromium4.connect(remoteWs);
       }
     } else {
-      browser = await chromium.launch({
+      const executablePath = resolveChromiumExecutablePath();
+      browser = await chromium4.launch({
         headless: true,
+        ...executablePath ? { executablePath } : {},
         args: [
           "--no-sandbox",
           "--disable-setuid-sandbox",
@@ -2128,18 +4250,84 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
   let mobileIssuesCount = 0;
   let seoIssuesCount = 0;
   let securityIssuesCount = 0;
+  const collectedMediaItems = [];
+  const collectedLinks = [];
+  let insecureMediaDevicesContext = false;
+  let webVitals;
+  let totalUncompressedAssets = 0;
+  const a11yTotals = {
+    missingAltCount: 0,
+    unlabeledControlsCount: 0,
+    missingFormLabelsCount: 0,
+    missingMainLandmark: false,
+    headingSkipsCount: 0
+  };
   try {
     const context = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       userAgent: "ShipCheckBot/1.0 (+https://shipcheck.dev)"
     });
+    await context.addInitScript(() => {
+      const vitals = { lcpMs: null, cls: 0 };
+      try {
+        new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            vitals.lcpMs = Math.round(entry.startTime);
+          }
+        }).observe({ type: "largest-contentful-paint", buffered: true });
+      } catch {
+      }
+      try {
+        new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            if (!entry.hadRecentInput && typeof entry.value === "number") {
+              vitals.cls += entry.value;
+            }
+          }
+        }).observe({ type: "layout-shift", buffered: true });
+      } catch {
+      }
+      window.__shipcheckVitals = vitals;
+    });
     const page = await context.newPage();
-    await page.route("**/*", (route) => {
-      const resourceType = route.request().resourceType();
-      if (resourceType === "media" || resourceType === "font") {
+    const scannerSuppressedUrls = /* @__PURE__ */ new Set();
+    await page.route("**/*", async (route) => {
+      const req = route.request();
+      const reqUrl = req.url();
+      const resourceType = req.resourceType();
+      if (resourceType === "font") {
+        scannerSuppressedUrls.add(reqUrl);
         return route.abort();
       }
-      return route.continue();
+      if (reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) {
+        try {
+          await normalizeAndValidateUrl(reqUrl, { allowLocalScans: options.allowLocalScans });
+        } catch {
+          scannerSuppressedUrls.add(reqUrl);
+          return route.abort();
+        }
+      }
+      if (resourceType === "media" && !probeMedia) {
+        return route.abort();
+      }
+      const headers = { ...req.headers() };
+      let modified = false;
+      if (options.authHeaders) {
+        try {
+          if (new URL(reqUrl).origin === origin) {
+            for (const [k, v] of Object.entries(options.authHeaders)) {
+              headers[k] = v;
+            }
+            modified = true;
+          }
+        } catch {
+        }
+      }
+      if (resourceType === "media" && !headers.range && !headers.Range && !/\.(m3u8|mpd)(?:\?|$)/i.test(reqUrl)) {
+        headers.Range = "bytes=0-65535";
+        modified = true;
+      }
+      return route.continue(modified ? { headers } : void 0);
     });
     while (queue.length > 0 && visited.size < maxPages) {
       const currentUrl = queue.shift();
@@ -2151,7 +4339,7 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
       }
       visited.add(currentUrl);
       const pageIndex = visited.size;
-      const pct = Math.min(85, 25 + Math.round(pageIndex / maxPages * 55));
+      const pct = Math.min(82, 22 + Math.round(pageIndex / maxPages * 52));
       options.onProgress?.(
         "crawling",
         `Auditing page ${pageIndex}/${maxPages}: ${new URL(currentUrl).pathname || "/"}`,
@@ -2160,7 +4348,9 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
       );
       const pageErrors = [];
       const consoleErrors = [];
+      const failedRequests = [];
       const failedResponses = [];
+      const seenResponseUrls = /* @__PURE__ */ new Set();
       const onPageError = (err) => {
         pageErrors.push(err.message || String(err));
       };
@@ -2169,29 +4359,41 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
           consoleErrors.push(msg.text());
         }
       };
+      const onRequestFailed = (req) => {
+        failedRequests.push({ url: req.url(), errorText: req.failure()?.errorText || "" });
+      };
       const onResponse = (res) => {
         const status = res.status();
         const url = res.url();
+        const rType = res.request().resourceType();
         if (status >= 400 && !url.endsWith("/favicon.ico")) {
-          failedResponses.push({
-            url,
-            status,
-            resourceType: res.request().resourceType()
-          });
+          failedResponses.push({ url, status, resourceType: rType });
+        } else if (status === 200 && !seenResponseUrls.has(url) && (rType === "document" || rType === "script" || rType === "stylesheet")) {
+          seenResponseUrls.add(url);
+          const hdrs = res.headers();
+          const len = Number(hdrs["content-length"] || 0);
+          if (len > 5e4 && !hdrs["content-encoding"]) {
+            totalUncompressedAssets += 1;
+            addIssue({
+              category: "NETWORK" /* NETWORK */,
+              severity: "INFO" /* INFO */,
+              title: `Uncompressed ${rType} payload (${Math.round(len / 1024)} KB)`,
+              description: `${url} was delivered (${Math.round(len / 1024)} KB) without gzip or brotli compression.`,
+              remediation: "Enable brotli or gzip compression at your CDN or reverse proxy.",
+              pageUrl: currentUrl,
+              evidence: { ruleId: "perf/uncompressed-asset", confidence: "high", url, bytes: len, resourceType: rType }
+            });
+          }
         }
       };
       page.on("pageerror", onPageError);
       page.on("console", onConsole);
+      page.on("requestfailed", onRequestFailed);
       page.on("response", onResponse);
       try {
         await page.setViewportSize({ width: 1280, height: 800 });
-        const mainResponse = await page.goto(currentUrl, {
-          waitUntil: "networkidle",
-          timeout: 15e3
-        }).catch(async () => {
-          return page.goto(currentUrl, { waitUntil: "domcontentloaded", timeout: 15e3 });
-        });
-        await page.waitForTimeout(450);
+        const mainResponse = await page.goto(currentUrl, { waitUntil: "networkidle", timeout: 15e3 }).catch(async () => page.goto(currentUrl, { waitUntil: "domcontentloaded", timeout: 15e3 }));
+        await page.waitForTimeout(550);
         if (mainResponse) {
           const status = mainResponse.status();
           if (status >= 400) {
@@ -2222,6 +4424,38 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
             }
           }
         }
+        if (pageIndex === 1) {
+          const safeSelectors = await page.evaluate(() => {
+            const candidates = Array.from(
+              document.querySelectorAll('button, [role="tab"]')
+            );
+            const destructive = /delete|remove|destroy|sign out|log out|logout|pay|checkout|buy|purchase|submit|unsubscribe|reset/i;
+            const out = [];
+            candidates.forEach((el, idx) => {
+              if (out.length >= 3) return;
+              const rect = el.getBoundingClientRect();
+              const text = (el.innerText || el.getAttribute("aria-label") || "").trim();
+              if (rect.width > 0 && rect.height > 0 && text.length > 0 && !destructive.test(text) && !el.disabled) {
+                el.setAttribute("data-shipcheck-probe-idx", String(idx));
+                out.push(`[data-shipcheck-probe-idx="${idx}"]`);
+              }
+            });
+            return out;
+          });
+          for (const sel of safeSelectors) {
+            try {
+              const beforeUrl = page.url();
+              await page.click(sel, { timeout: 1200, noWaitAfter: true });
+              await page.waitForTimeout(180);
+              if (page.url() !== beforeUrl) {
+                await page.goto(beforeUrl, { waitUntil: "domcontentloaded", timeout: 8e3 }).catch(() => {
+                });
+                await page.waitForTimeout(200);
+              }
+            } catch {
+            }
+          }
+        }
         for (const errMsg of pageErrors) {
           consoleIssuesCount += 1;
           addIssue({
@@ -2231,10 +4465,25 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
             description: `An unhandled JavaScript error occurred during page execution: ${errMsg.slice(0, 240)}`,
             remediation: "Inspect the stack trace in browser DevTools and wrap fragile initialization or async code with error boundaries.",
             pageUrl: currentUrl,
-            evidence: { type: "pageerror", message: errMsg }
+            evidence: { type: "pageerror", message: errMsg, ruleId: "console/uncaught-error", confidence: "high", isBlocker: true }
           });
         }
+        const errFailedRequests = failedRequests.filter((r) => r.errorText === "net::ERR_FAILED");
+        const nonFontOrSameOriginFailed = errFailedRequests.some(({ url }) => {
+          if (scannerSuppressedUrls.has(url)) return false;
+          try {
+            const parsed = new URL(url);
+            if (parsed.hostname === "fonts.googleapis.com" || parsed.hostname === "fonts.gstatic.com") {
+              return false;
+            }
+          } catch {
+          }
+          return true;
+        });
         for (const msg of consoleErrors) {
+          if (msg.trim() === "Failed to load resource: net::ERR_FAILED" && errFailedRequests.length > 0 && !nonFontOrSameOriginFailed) {
+            continue;
+          }
           consoleIssuesCount += 1;
           addIssue({
             category: "CONSOLE" /* CONSOLE */,
@@ -2243,20 +4492,20 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
             description: `Browser console logged an error: ${msg.slice(0, 240)}`,
             remediation: "Resolve the underlying client error or failed API call triggering console.error during render.",
             pageUrl: currentUrl,
-            evidence: { type: "console.error", message: msg }
+            evidence: { type: "console.error", message: msg, ruleId: "console/error", confidence: "high", isBlocker: true }
           });
         }
         for (const failed of failedResponses) {
-          if (failed.resourceType === "image") {
+          if (failed.resourceType === "image" || failed.resourceType === "media") {
             brokenAssetCount += 1;
             addIssue({
               category: "BROKEN_ASSET" /* BROKEN_ASSET */,
               severity: "CRITICAL" /* CRITICAL */,
-              title: `Broken image asset (HTTP ${failed.status})`,
-              description: `Image failed to load with HTTP ${failed.status}: ${failed.url}`,
+              title: `Broken ${failed.resourceType} asset (HTTP ${failed.status})`,
+              description: `${failed.resourceType} failed to load with HTTP ${failed.status}: ${failed.url}`,
               remediation: "Verify the asset path exists in your build output or CDN bucket and uses case-exact filenames.",
               pageUrl: currentUrl,
-              evidence: failed
+              evidence: { ...failed, ruleId: failed.resourceType === "media" ? "media/http-error" : "asset/broken-img", isBlocker: true }
             });
           } else {
             networkIssuesCount += 1;
@@ -2279,15 +4528,242 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
             complete: img.complete,
             naturalWidth: img.naturalWidth
           }));
+          const mediaElements = Array.from(document.querySelectorAll("video, audio")).map((el) => {
+            const isVideo = el.tagName.toLowerCase() === "video";
+            const mediaEl = el;
+            const videoEl = isVideo ? el : null;
+            const sourceChildren = Array.from(el.querySelectorAll("source")).map((s) => ({
+              src: s.getAttribute("src") || "",
+              type: s.getAttribute("type") || ""
+            }));
+            const primarySource = mediaEl.currentSrc || el.getAttribute("src") || sourceChildren.find((s) => s.src)?.src || "";
+            const declaredType = sourceChildren.find((s) => s.src === primarySource || !primarySource)?.type || null;
+            let mediaError = null;
+            if (mediaEl.error) {
+              const codeMap = {
+                1: "MEDIA_ERR_ABORTED",
+                2: "MEDIA_ERR_NETWORK",
+                3: "MEDIA_ERR_DECODE",
+                4: "MEDIA_ERR_SRC_NOT_SUPPORTED"
+              };
+              mediaError = codeMap[mediaEl.error.code] || `MEDIA_ERR_${mediaEl.error.code}`;
+              if (mediaEl.error.message) {
+                mediaError += `: ${mediaEl.error.message}`;
+              }
+            }
+            const hasCaptions = isVideo ? Array.from(el.querySelectorAll("track")).some((t) => {
+              const kind = (t.getAttribute("kind") || "subtitles").toLowerCase();
+              return kind === "captions" || kind === "subtitles";
+            }) : void 0;
+            return {
+              kind: isVideo ? "video" : "audio",
+              src: primarySource,
+              declaredType,
+              hasControls: mediaEl.hasAttribute("controls"),
+              autoplay: mediaEl.autoplay || el.hasAttribute("autoplay"),
+              muted: mediaEl.muted || el.hasAttribute("muted"),
+              hasCaptions,
+              posterUrl: videoEl ? videoEl.getAttribute("poster") : null,
+              crossOriginAttr: el.getAttribute("crossorigin"),
+              readyState: mediaEl.readyState,
+              networkState: mediaEl.networkState,
+              mediaError,
+              videoWidth: videoEl ? videoEl.videoWidth : null,
+              videoHeight: videoEl ? videoEl.videoHeight : null,
+              durationSec: Number.isFinite(mediaEl.duration) ? Number(mediaEl.duration.toFixed(1)) : null
+            };
+          });
+          const htmlAndScripts = document.documentElement?.innerHTML || "";
+          const streamMatches = Array.from(
+            htmlAndScripts.matchAll(
+              /["']((?:https?:\/\/|\/)[^"'\s]+\.(?:m3u8|mpd)(?:\?[^"'\s]*)?)["']/gi
+            )
+          ).map((m) => m[1]);
+          const usesMediaDevices = /\b(?:navigator\.mediaDevices\.getUserMedia|new\s+(?:window\.)?(?:AudioContext|webkitAudioContext)|RTCPeerConnection|MediaRecorder)\b/.test(
+            htmlAndScripts
+          );
           const title = document.title?.trim() || "";
           const htmlLang = document.documentElement?.getAttribute("lang")?.trim() || "";
           const description = document.querySelector('meta[name="description"]')?.getAttribute("content")?.trim() || "";
           const viewport = document.querySelector('meta[name="viewport"]')?.getAttribute("content")?.trim() || "";
+          const canonical = document.querySelector('link[rel="canonical"]')?.getAttribute("href")?.trim() || "";
           const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute("content")?.trim() || "";
           const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute("content")?.trim() || "";
           const links = Array.from(document.querySelectorAll("a[href]")).map((a) => a.href).filter(Boolean);
-          return { imgs, title, htmlLang, description, viewport, ogTitle, ogImage, links };
+          const hasMainLandmark = Boolean(
+            document.querySelector('main, [role="main"]')
+          );
+          const headings = Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map(
+            (h) => Number(h.tagName.slice(1))
+          );
+          let headingSkipsCount = 0;
+          for (let i = 1; i < headings.length; i += 1) {
+            if (headings[i] - headings[i - 1] > 1) headingSkipsCount += 1;
+          }
+          const unlabeledControlsCount = Array.from(
+            document.querySelectorAll("button, a[href]")
+          ).filter((el) => {
+            const text = (el.textContent || "").trim();
+            const aria = el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby")?.trim() || el.getAttribute("title")?.trim();
+            const imgAlt = el.querySelector("img[alt]")?.getAttribute("alt")?.trim();
+            return !text && !aria && !imgAlt;
+          }).length;
+          const missingFormLabelsCount = Array.from(
+            document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea')
+          ).filter((el) => {
+            const id = el.getAttribute("id");
+            const hasForLabel = id ? Boolean(document.querySelector(`label[for="${CSS.escape(id)}"]`)) : false;
+            const wrappedLabel = Boolean(el.closest("label"));
+            const aria = el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby")?.trim() || el.getAttribute("placeholder")?.trim();
+            return !hasForLabel && !wrappedLabel && !aria;
+          }).length;
+          const rootEl = document.querySelector("#root, #app, #__next") || document.body;
+          const visibleTextLen = (rootEl?.textContent || "").replace(/\s+/g, "").length;
+          const scriptSrcCount = document.querySelectorAll("script[src]").length;
+          const nav = performance.getEntriesByType("navigation")[0];
+          const paints = performance.getEntriesByType("paint");
+          const fcpEntry = paints.find((p) => p.name === "first-contentful-paint");
+          const resources = performance.getEntriesByType("resource");
+          let jsBytes = 0;
+          let totalBytes = nav?.transferSize || 0;
+          for (const res of resources) {
+            const size = res.transferSize || res.encodedBodySize || 0;
+            totalBytes += size;
+            if (res.initiatorType === "script" || /\.m?js(?:\?|$)/i.test(res.name)) {
+              jsBytes += size;
+            }
+          }
+          const capturedVitals = window.__shipcheckVitals;
+          return {
+            imgs,
+            mediaElements,
+            streamMatches,
+            usesMediaDevices,
+            title,
+            htmlLang,
+            description,
+            viewport,
+            canonical,
+            ogTitle,
+            ogImage,
+            links,
+            hasMainLandmark,
+            headingSkipsCount,
+            unlabeledControlsCount,
+            missingFormLabelsCount,
+            visibleTextLen,
+            scriptSrcCount,
+            vitals: {
+              ttfbMs: nav ? Math.max(0, Math.round(nav.responseStart - nav.requestStart)) : null,
+              fcpMs: fcpEntry ? Math.round(fcpEntry.startTime) : null,
+              lcpMs: capturedVitals?.lcpMs ?? null,
+              cls: typeof capturedVitals?.cls === "number" ? Number(capturedVitals.cls.toFixed(3)) : null,
+              domNodes: document.querySelectorAll("*").length,
+              jsPayloadKb: Math.round(jsBytes / 1024),
+              totalTransferKb: Math.round(totalBytes / 1024)
+            }
+          };
         });
+        if (pageIndex === 1) {
+          webVitals = {
+            ...domReport.vitals,
+            uncompressedAssetsCount: totalUncompressedAssets
+          };
+          if (domReport.vitals.lcpMs !== null && domReport.vitals.lcpMs > 4e3) {
+            networkIssuesCount += 1;
+            addIssue({
+              category: "NETWORK" /* NETWORK */,
+              severity: "WARNING" /* WARNING */,
+              title: `Slow Largest Contentful Paint (${(domReport.vitals.lcpMs / 1e3).toFixed(2)}s)`,
+              description: `LCP measured ${domReport.vitals.lcpMs}ms, exceeding Google's 4.0s poor threshold.`,
+              remediation: "Preload hero assets/images, inline critical CSS, and defer non-essential client scripts.",
+              pageUrl: currentUrl,
+              evidence: { ruleId: "perf/slow-lcp", confidence: "high", lcpMs: domReport.vitals.lcpMs }
+            });
+          }
+          if (domReport.vitals.cls !== null && domReport.vitals.cls > 0.25) {
+            mobileIssuesCount += 1;
+            addIssue({
+              category: "MOBILE" /* MOBILE */,
+              severity: "WARNING" /* WARNING */,
+              title: `High Cumulative Layout Shift (CLS ${domReport.vitals.cls})`,
+              description: `Unexpected layout shifts totaled CLS ${domReport.vitals.cls} (healthy threshold <= 0.1).`,
+              remediation: "Reserve explicit width/height or aspect-ratio boxes on images, videos, and dynamic banners.",
+              pageUrl: currentUrl,
+              evidence: { ruleId: "perf/high-cls", confidence: "high", cls: domReport.vitals.cls }
+            });
+          }
+          if (domReport.vitals.jsPayloadKb > 1500) {
+            networkIssuesCount += 1;
+            addIssue({
+              category: "NETWORK" /* NETWORK */,
+              severity: "WARNING" /* WARNING */,
+              title: `Heavy JavaScript bundle (${domReport.vitals.jsPayloadKb} KB transferred)`,
+              description: `Initial load transferred ${domReport.vitals.jsPayloadKb} KB of JS, slowing Time-to-Interactive on mobile networks.`,
+              remediation: "Code-split heavy routes/libraries with dynamic import() and remove unused client dependencies.",
+              pageUrl: currentUrl,
+              evidence: { ruleId: "perf/heavy-js-bundle", confidence: "high", jsPayloadKb: domReport.vitals.jsPayloadKb }
+            });
+          }
+          if (domReport.visibleTextLen === 0 && domReport.scriptSrcCount > 0) {
+            consoleIssuesCount += 1;
+            addIssue({
+              category: "CONSOLE" /* CONSOLE */,
+              severity: "CRITICAL" /* CRITICAL */,
+              title: "Blank / unhydrated SPA root detected",
+              description: `Page loaded ${domReport.scriptSrcCount} script bundle(s) but rendered 0 visible characters inside the root container.`,
+              remediation: "Check client hydration errors, missing router fallbacks, or uncaught startup exceptions.",
+              pageUrl: currentUrl,
+              evidence: { ruleId: "console/blank-root-hydration", confidence: "high", isBlocker: true }
+            });
+          }
+        } else if (webVitals) {
+          webVitals.uncompressedAssetsCount = totalUncompressedAssets;
+        }
+        if (probeMedia) {
+          const candidates = [...domReport.mediaElements];
+          const seenMediaUrls = new Set(candidates.map((c) => c.src).filter(Boolean));
+          for (const streamUrl of domReport.streamMatches) {
+            if (!seenMediaUrls.has(streamUrl)) {
+              seenMediaUrls.add(streamUrl);
+              candidates.push({ kind: "stream", src: streamUrl });
+            }
+          }
+          for (const candidate of candidates.slice(0, 12)) {
+            const probed = await inspectMediaCandidate(candidate, currentUrl, {
+              allowLocalScans: options.allowLocalScans,
+              targetOrigin: origin,
+              authHeaders: options.authHeaders
+            });
+            collectedMediaItems.push(probed.item);
+            for (const mediaIssue of probed.issues) {
+              if (mediaIssue.category === "BROKEN_ASSET" /* BROKEN_ASSET */) brokenAssetCount += 1;
+              else if (mediaIssue.category === "CONSOLE" /* CONSOLE */) consoleIssuesCount += 1;
+              else if (mediaIssue.category === "NETWORK" /* NETWORK */) networkIssuesCount += 1;
+              else if (mediaIssue.category === "MOBILE" /* MOBILE */) mobileIssuesCount += 1;
+              else seoIssuesCount += 1;
+              addIssue(mediaIssue);
+            }
+          }
+          const parsedPage = new URL(currentUrl);
+          const isLocal = parsedPage.hostname === "127.0.0.1" || parsedPage.hostname === "localhost";
+          if (domReport.usesMediaDevices && parsedPage.protocol !== "https:" && !isLocal) {
+            insecureMediaDevicesContext = true;
+            securityIssuesCount += 1;
+            addIssue({
+              category: "SECURITY" /* SECURITY */,
+              severity: "CRITICAL" /* CRITICAL */,
+              title: "WebRTC / Audio/Media capture requires HTTPS secure context",
+              description: "Page references getUserMedia/WebRTC/Audio APIs over plaintext HTTP, which browsers block outside localhost.",
+              remediation: "Serve the application exclusively over HTTPS before deploying audio/video capture features.",
+              pageUrl: currentUrl,
+              evidence: { ruleId: "media/webrtc-insecure-context", confidence: "high", isBlocker: true }
+            });
+          }
+        }
+        for (const href of domReport.links) {
+          collectedLinks.push({ url: href, sourcePage: currentUrl });
+        }
         for (const img of domReport.imgs) {
           if (img.complete && img.naturalWidth === 0) {
             brokenAssetCount += 1;
@@ -2301,6 +4777,7 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
               evidence: { ...img, ruleId: "asset/broken-img", confidence: "high", isBlocker: true }
             });
           } else if (img.alt === null) {
+            a11yTotals.missingAltCount += 1;
             seoIssuesCount += 1;
             addIssue({
               category: "SEO" /* SEO */,
@@ -2312,6 +4789,48 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
               evidence: { ruleId: "a11y/img-alt", confidence: "high", src: img.src }
             });
           }
+        }
+        if (pageIndex === 1 && !domReport.hasMainLandmark) {
+          a11yTotals.missingMainLandmark = true;
+          seoIssuesCount += 1;
+          addIssue({
+            category: "SEO" /* SEO */,
+            severity: "INFO" /* INFO */,
+            title: "Missing <main> landmark region",
+            description: 'Document does not contain a <main> element or role="main" landmark for keyboard/screen-reader navigation.',
+            remediation: "Wrap the primary page content in a single <main> landmark.",
+            pageUrl: currentUrl,
+            evidence: { ruleId: "a11y/missing-main-landmark", confidence: "high" }
+          });
+        }
+        if (domReport.unlabeledControlsCount > 0) {
+          a11yTotals.unlabeledControlsCount += domReport.unlabeledControlsCount;
+          seoIssuesCount += 1;
+          addIssue({
+            category: "SEO" /* SEO */,
+            severity: "WARNING" /* WARNING */,
+            title: `${domReport.unlabeledControlsCount} interactive button/link(s) missing accessible name`,
+            description: "Icon-only buttons or links lack visible text, aria-label, or title attributes.",
+            remediation: "Add descriptive aria-label text to every icon-only <button> and <a> control.",
+            pageUrl: currentUrl,
+            evidence: { ruleId: "a11y/unlabeled-control", confidence: "high", count: domReport.unlabeledControlsCount }
+          });
+        }
+        if (domReport.missingFormLabelsCount > 0) {
+          a11yTotals.missingFormLabelsCount += domReport.missingFormLabelsCount;
+          seoIssuesCount += 1;
+          addIssue({
+            category: "SEO" /* SEO */,
+            severity: "INFO" /* INFO */,
+            title: `${domReport.missingFormLabelsCount} form field(s) lack accessible label`,
+            description: "Input/select elements were found without an associated <label>, aria-label, or placeholder.",
+            remediation: 'Pair form controls with <label htmlFor="..."> or explicit aria-label attributes.',
+            pageUrl: currentUrl,
+            evidence: { ruleId: "a11y/missing-form-label", confidence: "medium", count: domReport.missingFormLabelsCount }
+          });
+        }
+        if (domReport.headingSkipsCount > 0) {
+          a11yTotals.headingSkipsCount += domReport.headingSkipsCount;
         }
         if (!domReport.htmlLang) {
           seoIssuesCount += 1;
@@ -2347,6 +4866,18 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
             remediation: 'Add <meta name="description" content="..."> summarizing the page in 120\u2013160 characters.',
             pageUrl: currentUrl,
             evidence: { tag: 'meta[name="description"]' }
+          });
+        }
+        if (pageIndex === 1 && !domReport.canonical) {
+          seoIssuesCount += 1;
+          addIssue({
+            category: "SEO" /* SEO */,
+            severity: "INFO" /* INFO */,
+            title: 'Missing <link rel="canonical"> tag',
+            description: "Primary page does not specify a canonical URL to prevent duplicate-index fragmentation.",
+            remediation: 'Add <link rel="canonical" href="https://your-domain.com/..."> in <head>.',
+            pageUrl: currentUrl,
+            evidence: { ruleId: "seo/missing-canonical", confidence: "high" }
           });
         }
         if (!domReport.ogTitle || !domReport.ogImage) {
@@ -2431,7 +4962,7 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
             const parsedLink = new URL(link);
             parsedLink.hash = "";
             const normalized = parsedLink.toString();
-            if (parsedLink.origin === origin && !visited.has(normalized) && !queue.includes(normalized) && !normalized.match(/\.(pdf|zip|png|jpg|jpeg|svg|webp|gif)$/i)) {
+            if (parsedLink.origin === origin && !visited.has(normalized) && !queue.includes(normalized) && !normalized.match(/\.(pdf|zip|png|jpg|jpeg|svg|webp|gif|mp4|webm|mp3|wav|m3u8|mpd)$/i)) {
               queue.push(normalized);
             }
           } catch {
@@ -2440,6 +4971,7 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
       } finally {
         page.off("pageerror", onPageError);
         page.off("console", onConsole);
+        page.off("requestfailed", onRequestFailed);
         page.off("response", onResponse);
       }
     }
@@ -2447,12 +4979,50 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
   } finally {
     await browser.close();
   }
+  options.onProgress?.("links", "Verifying outbound/internal links, robots.txt & sitemap...", 86, visited.size);
+  const [linkProbe, robotsSitemap] = await Promise.all([
+    probeLinksBatch(collectedLinks, {
+      allowLocalScans: options.allowLocalScans,
+      targetOrigin: origin,
+      authHeaders: options.authHeaders,
+      limit: 14
+    }),
+    probeRobotsAndSitemap(origin, {
+      allowLocalScans: options.allowLocalScans,
+      targetOrigin: origin,
+      authHeaders: options.authHeaders
+    })
+  ]);
+  for (const linkIssue of linkProbe.issues) {
+    networkIssuesCount += 1;
+    addIssue(linkIssue);
+  }
+  const linkSummary = {
+    checkedCount: linkProbe.checkedCount,
+    brokenCount: linkProbe.brokenLinks.length,
+    hasRobotsTxt: robotsSitemap.hasRobotsTxt,
+    hasSitemapXml: robotsSitemap.hasSitemapXml,
+    brokenLinks: linkProbe.brokenLinks.slice(0, 12)
+  };
+  const mediaSummary = collectedMediaItems.length > 0 || insecureMediaDevicesContext ? {
+    videoCount: collectedMediaItems.filter((m) => m.kind === "video").length,
+    audioCount: collectedMediaItems.filter((m) => m.kind === "audio").length,
+    streamCount: collectedMediaItems.filter((m) => m.kind === "stream").length,
+    brokenCount: collectedMediaItems.filter((m) => !m.playable).length,
+    autoplayBlockedRiskCount: collectedMediaItems.filter((m) => m.autoplay && !m.muted).length,
+    missingCaptionsCount: collectedMediaItems.filter(
+      (m) => m.kind === "video" && !m.muted && m.hasCaptions === false
+    ).length,
+    corsRestrictedCount: collectedMediaItems.filter((m) => m.corsAllowed === false).length,
+    insecureMediaDevicesContext,
+    items: collectedMediaItems.slice(0, 15)
+  } : void 0;
   const passedChecks = [];
-  if (consoleIssuesCount === 0) passedChecks.push("Zero uncaught runtime or console errors");
-  if (networkIssuesCount === 0) passedChecks.push("All crawled routes and API requests returned 2xx/3xx");
-  if (brokenAssetCount === 0) passedChecks.push("All rendered images and static assets loaded cleanly");
+  if (consoleIssuesCount === 0) passedChecks.push("Zero uncaught runtime, click, or console errors");
+  if (networkIssuesCount === 0) passedChecks.push("All crawled routes, API calls, and links returned 2xx/3xx");
+  if (brokenAssetCount === 0) passedChecks.push("All rendered images, video, audio, and static assets loaded cleanly");
   if (mobileIssuesCount === 0) passedChecks.push("Mobile viewport (390\xD7844) rendered with zero horizontal overflow");
-  if (seoIssuesCount === 0) passedChecks.push("Title, meta description, and OpenGraph tags verified");
+  if (seoIssuesCount === 0) passedChecks.push("Title, meta description, OpenGraph, canonical, and a11y tags verified");
   if (securityIssuesCount === 0) passedChecks.push("HTTPS and baseline security response headers verified");
   return {
     issues,
@@ -2460,7 +5030,12 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
     pagesScanned: visited.size,
     screenshots,
     detectedStack,
-    unassessedCategories: []
+    unassessedCategories: [],
+    webVitals,
+    mediaSummary,
+    linkSummary,
+    a11ySummary: a11yTotals,
+    authHeaderNamesUsed: listHeaderNames(options.authHeaders)
   };
 }
 
@@ -2484,11 +5059,12 @@ async function fetchWithTimeout(url, options = {}) {
     clearTimeout(timeout);
   }
 }
-async function safeFetchFollowingRedirects(url, allowLocalScans, method = "GET", maxRedirects = 3) {
+async function safeFetchFollowingRedirects(url, targetOrigin, allowLocalScans, authHeaders, method = "GET", maxRedirects = 3) {
   let currentUrl = url;
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     await normalizeAndValidateUrl(currentUrl, { allowLocalScans });
-    const response = await fetchWithTimeout(currentUrl, { method });
+    const headers = sameOriginHeaders(currentUrl, targetOrigin, authHeaders);
+    const response = await fetchWithTimeout(currentUrl, { method, headers });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
       if (!location) {
@@ -2503,6 +5079,7 @@ async function safeFetchFollowingRedirects(url, allowLocalScans, method = "GET",
 }
 async function runHttpCheerioAudit(targetUrl, options = {}) {
   const maxPages = options.maxPages ?? (Number(process.env.MAX_PAGES_PER_SCAN) || DEFAULT_MAX_PAGES2);
+  const probeMedia = options.probeMedia !== false;
   const issues = [];
   const dedupeKeys = /* @__PURE__ */ new Set();
   const addIssue = (issue) => {
@@ -2523,12 +5100,22 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
   let mobileIssuesCount = 0;
   let seoIssuesCount = 0;
   let securityIssuesCount = 0;
+  const collectedMediaItems = [];
+  const collectedLinks = [];
+  let insecureMediaDevicesContext = false;
+  const a11yTotals = {
+    missingAltCount: 0,
+    unlabeledControlsCount: 0,
+    missingFormLabelsCount: 0,
+    missingMainLandmark: false,
+    headingSkipsCount: 0
+  };
   while (queue.length > 0 && visited.size < maxPages) {
     const currentUrl = queue.shift();
     if (visited.has(currentUrl)) continue;
     visited.add(currentUrl);
     const pageIndex = visited.size;
-    const pct = Math.min(85, 25 + Math.round(pageIndex / maxPages * 55));
+    const pct = Math.min(82, 22 + Math.round(pageIndex / maxPages * 52));
     options.onProgress?.(
       "crawling",
       `HTTP audit ${pageIndex}/${maxPages}: ${new URL(currentUrl).pathname || "/"}`,
@@ -2538,7 +5125,13 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
     let res;
     let finalUrl = currentUrl;
     try {
-      const result = await safeFetchFollowingRedirects(currentUrl, options.allowLocalScans, "GET");
+      const result = await safeFetchFollowingRedirects(
+        currentUrl,
+        origin,
+        options.allowLocalScans,
+        options.authHeaders,
+        "GET"
+      );
       res = result.response;
       finalUrl = result.finalUrl;
     } catch (err) {
@@ -2610,6 +5203,7 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
     const description = $('meta[name="description"]').attr("content")?.trim() || "";
     const ogTitle = $('meta[property="og:title"]').attr("content")?.trim() || "";
     const ogImage = $('meta[property="og:image"]').attr("content")?.trim() || "";
+    const canonical = $('link[rel="canonical"]').attr("href")?.trim() || "";
     const viewport = $('meta[name="viewport"]').attr("content")?.trim() || "";
     if (!title) {
       seoIssuesCount += 1;
@@ -2635,6 +5229,18 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
         evidence: { tag: 'meta[name="description"]' }
       });
     }
+    if (pageIndex === 1 && !canonical) {
+      seoIssuesCount += 1;
+      addIssue({
+        category: "SEO" /* SEO */,
+        severity: "INFO" /* INFO */,
+        title: 'Missing <link rel="canonical"> tag',
+        description: "Document lacks a canonical link element for search indexing clarity.",
+        remediation: 'Add <link rel="canonical" href="https://your-domain.com/..."> inside <head>.',
+        pageUrl: finalUrl,
+        evidence: { ruleId: "seo/missing-canonical", confidence: "high" }
+      });
+    }
     if (!ogTitle || !ogImage) {
       seoIssuesCount += 1;
       addIssue({
@@ -2657,6 +5263,19 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
         remediation: "Include the responsive viewport meta tag in <head>.",
         pageUrl: finalUrl,
         evidence: { missingTag: 'meta[name="viewport"]' }
+      });
+    }
+    if (pageIndex === 1 && $('main, [role="main"]').length === 0) {
+      a11yTotals.missingMainLandmark = true;
+      seoIssuesCount += 1;
+      addIssue({
+        category: "SEO" /* SEO */,
+        severity: "INFO" /* INFO */,
+        title: "Missing <main> landmark region",
+        description: 'Document does not contain a <main> or role="main" landmark for assistive navigation.',
+        remediation: "Wrap the primary page content in a single <main> landmark.",
+        pageUrl: finalUrl,
+        evidence: { ruleId: "a11y/missing-main-landmark", confidence: "high" }
       });
     }
     const overflowWidthMatch = /(?:min-width|width)\s*:\s*(\d{3,4})px/i.exec(html);
@@ -2685,11 +5304,19 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
         evidence: { source: "inline-script-static-check" }
       });
     }
-    const apiMatches = Array.from(scriptContents.matchAll(/fetch\(\s*['"]([^'"]+)['"]\s*\)/g)).map((m) => m[1]);
+    const apiMatches = Array.from(scriptContents.matchAll(/fetch\(\s*['"]([^'"]+)['"]\s*\)/g)).map(
+      (m) => m[1]
+    );
     for (const apiPath of apiMatches.slice(0, 5)) {
       try {
         const apiUrl = new URL(apiPath, finalUrl).toString();
-        const apiRes = await safeFetchFollowingRedirects(apiUrl, options.allowLocalScans, "GET");
+        const apiRes = await safeFetchFollowingRedirects(
+          apiUrl,
+          origin,
+          options.allowLocalScans,
+          options.authHeaders,
+          "GET"
+        );
         if (apiRes.response.status >= 400) {
           networkIssuesCount += 1;
           addIssue({
@@ -2705,13 +5332,100 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
       } catch {
       }
     }
+    if (probeMedia) {
+      const mediaCandidates = [];
+      $("video, audio").each((_, el) => {
+        const $el = $(el);
+        const isVideo = el.tagName.toLowerCase() === "video";
+        const firstSource = $el.find("source[src]").first();
+        const src = $el.attr("src") || firstSource.attr("src") || "";
+        const declaredType = firstSource.attr("type") || null;
+        const hasCaptions = isVideo ? $el.find("track").toArray().some((t) => {
+          const kind = ($(t).attr("kind") || "subtitles").toLowerCase();
+          return kind === "captions" || kind === "subtitles";
+        }) : void 0;
+        mediaCandidates.push({
+          kind: isVideo ? "video" : "audio",
+          src,
+          declaredType,
+          hasControls: $el.attr("controls") !== void 0,
+          autoplay: $el.attr("autoplay") !== void 0,
+          muted: $el.attr("muted") !== void 0,
+          hasCaptions,
+          posterUrl: isVideo ? $el.attr("poster") ?? null : null,
+          crossOriginAttr: $el.attr("crossorigin") ?? null
+        });
+      });
+      const seenMedia = new Set(
+        mediaCandidates.map((m) => {
+          try {
+            return new URL(m.src, finalUrl).toString();
+          } catch {
+            return m.src;
+          }
+        }).filter(Boolean)
+      );
+      for (const match of html.matchAll(
+        /["']((?:https?:\/\/|\/)[^"'\s]+\.(?:m3u8|mpd)(?:\?[^"'\s]*)?)["']/gi
+      )) {
+        if (!match[1]) continue;
+        try {
+          const resolvedStreamUrl = new URL(match[1], finalUrl).toString();
+          if (!seenMedia.has(resolvedStreamUrl)) {
+            seenMedia.add(resolvedStreamUrl);
+            mediaCandidates.push({ kind: "stream", src: resolvedStreamUrl });
+          }
+        } catch {
+        }
+      }
+      for (const candidate of mediaCandidates.slice(0, 12)) {
+        const probed = await inspectMediaCandidate(candidate, finalUrl, {
+          allowLocalScans: options.allowLocalScans,
+          targetOrigin: origin,
+          authHeaders: options.authHeaders
+        });
+        collectedMediaItems.push(probed.item);
+        for (const mediaIssue of probed.issues) {
+          if (mediaIssue.category === "BROKEN_ASSET" /* BROKEN_ASSET */) brokenAssetCount += 1;
+          else if (mediaIssue.category === "CONSOLE" /* CONSOLE */) consoleIssuesCount += 1;
+          else if (mediaIssue.category === "NETWORK" /* NETWORK */) networkIssuesCount += 1;
+          else if (mediaIssue.category === "MOBILE" /* MOBILE */) mobileIssuesCount += 1;
+          else seoIssuesCount += 1;
+          addIssue(mediaIssue);
+        }
+      }
+      const usesMediaDevices = /\b(?:navigator\.mediaDevices\.getUserMedia|new\s+(?:window\.)?(?:AudioContext|webkitAudioContext)|RTCPeerConnection|MediaRecorder)\b/.test(
+        html
+      );
+      const parsedPage = new URL(finalUrl);
+      const isLocal = parsedPage.hostname === "127.0.0.1" || parsedPage.hostname === "localhost";
+      if (usesMediaDevices && parsedPage.protocol !== "https:" && !isLocal) {
+        insecureMediaDevicesContext = true;
+        securityIssuesCount += 1;
+        addIssue({
+          category: "SECURITY" /* SECURITY */,
+          severity: "CRITICAL" /* CRITICAL */,
+          title: "WebRTC / Audio/Media capture requires HTTPS secure context",
+          description: "Page references getUserMedia/WebRTC/Audio APIs over plaintext HTTP, which browsers block outside localhost.",
+          remediation: "Serve the application exclusively over HTTPS before deploying audio/video capture features.",
+          pageUrl: finalUrl,
+          evidence: { ruleId: "media/webrtc-insecure-context", confidence: "high", isBlocker: true }
+        });
+      }
+    }
     const imgSrcs = $("img[src]").map((_, el) => $(el).attr("src") || "").get().filter(Boolean).slice(0, 12);
     await Promise.all(
       imgSrcs.map(async (src) => {
         if (src.startsWith("data:")) return;
         try {
           const assetUrl = new URL(src, finalUrl).toString();
-          const assetRes = await safeFetchFollowingRedirects(assetUrl, options.allowLocalScans, "GET");
+          const assetRes = await safeFetchFollowingRedirects(
+            assetUrl,
+            origin,
+            options.allowLocalScans,
+            options.authHeaders,
+            "GET"
+          );
           if (assetRes.response.status >= 400) {
             brokenAssetCount += 1;
             addIssue({
@@ -2740,29 +5454,75 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
     );
     const links = $("a[href]").map((_, el) => $(el).attr("href") || "").get().filter(Boolean);
     for (const href of links) {
-      if (visited.size + queue.length >= maxPages * 3) break;
       try {
-        const parsedLink = new URL(href, finalUrl);
-        parsedLink.hash = "";
-        const normalized = parsedLink.toString();
-        if (parsedLink.origin === origin && !visited.has(normalized) && !queue.includes(normalized) && !normalized.match(/\.(pdf|zip|png|jpg|jpeg|svg|webp|gif)$/i)) {
+        const resolved = new URL(href, finalUrl);
+        if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+          collectedLinks.push({ url: resolved.toString(), sourcePage: finalUrl });
+        }
+        if (visited.size + queue.length >= maxPages * 3) continue;
+        resolved.hash = "";
+        const normalized = resolved.toString();
+        if (resolved.origin === origin && !visited.has(normalized) && !queue.includes(normalized) && !normalized.match(/\.(pdf|zip|png|jpg|jpeg|svg|webp|gif|mp4|webm|mp3|wav|m3u8|mpd)$/i)) {
           queue.push(normalized);
         }
       } catch {
       }
     }
   }
+  const [linkProbe, robotsSitemap] = await Promise.all([
+    probeLinksBatch(collectedLinks, {
+      allowLocalScans: options.allowLocalScans,
+      targetOrigin: origin,
+      authHeaders: options.authHeaders,
+      limit: 12
+    }),
+    probeRobotsAndSitemap(origin, {
+      allowLocalScans: options.allowLocalScans,
+      targetOrigin: origin,
+      authHeaders: options.authHeaders
+    })
+  ]);
+  for (const linkIssue of linkProbe.issues) {
+    networkIssuesCount += 1;
+    addIssue(linkIssue);
+  }
+  const linkSummary = {
+    checkedCount: linkProbe.checkedCount,
+    brokenCount: linkProbe.brokenLinks.length,
+    hasRobotsTxt: robotsSitemap.hasRobotsTxt,
+    hasSitemapXml: robotsSitemap.hasSitemapXml,
+    brokenLinks: linkProbe.brokenLinks.slice(0, 12)
+  };
+  const mediaSummary = collectedMediaItems.length > 0 || insecureMediaDevicesContext ? {
+    videoCount: collectedMediaItems.filter((m) => m.kind === "video").length,
+    audioCount: collectedMediaItems.filter((m) => m.kind === "audio").length,
+    streamCount: collectedMediaItems.filter((m) => m.kind === "stream").length,
+    brokenCount: collectedMediaItems.filter((m) => !m.playable).length,
+    autoplayBlockedRiskCount: collectedMediaItems.filter((m) => m.autoplay && !m.muted).length,
+    missingCaptionsCount: collectedMediaItems.filter(
+      (m) => m.kind === "video" && !m.muted && m.hasCaptions === false
+    ).length,
+    corsRestrictedCount: collectedMediaItems.filter((m) => m.corsAllowed === false).length,
+    insecureMediaDevicesContext,
+    items: collectedMediaItems.slice(0, 15)
+  } : void 0;
   const passedChecks = [];
-  if (networkIssuesCount === 0) passedChecks.push("All probed routes and endpoints returned 2xx/3xx");
-  if (brokenAssetCount === 0) passedChecks.push("All inspected image assets resolved cleanly");
-  if (seoIssuesCount === 0) passedChecks.push("Title, meta description, and OpenGraph tags verified");
+  if (networkIssuesCount === 0) passedChecks.push("All probed routes, links, and endpoints returned 2xx/3xx");
+  if (brokenAssetCount === 0) passedChecks.push("All inspected image and media assets resolved cleanly");
+  if (seoIssuesCount === 0) passedChecks.push("Title, meta description, canonical, and OpenGraph tags verified");
   if (securityIssuesCount === 0) passedChecks.push("HTTPS and baseline security response headers verified");
+  if (consoleIssuesCount === 0) {
+  }
   return {
     issues,
     passedChecks,
     pagesScanned: visited.size,
     detectedStack,
-    unassessedCategories: ["CONSOLE" /* CONSOLE */, "MOBILE" /* MOBILE */]
+    unassessedCategories: ["CONSOLE" /* CONSOLE */, "MOBILE" /* MOBILE */],
+    mediaSummary,
+    linkSummary,
+    a11ySummary: a11yTotals,
+    authHeaderNamesUsed: listHeaderNames(options.authHeaders)
   };
 }
 
@@ -2783,7 +5543,7 @@ async function runDualModeAudit(rawUrl, options = {}) {
     scanMode = "HTTP_CHEERIO" /* HTTP_CHEERIO */;
     options.onStep?.(
       "fallback",
-      "Fast HTTP Audit mode active \u2014 inspecting HTML, assets & headers...",
+      "Fast HTTP Audit mode active \u2014 inspecting HTML, media, links & headers...",
       25,
       "HTTP_CHEERIO" /* HTTP_CHEERIO */,
       0
@@ -2791,6 +5551,8 @@ async function runDualModeAudit(rawUrl, options = {}) {
     auditResult = await runHttpCheerioAudit(validated.normalizedUrl, {
       allowLocalScans: options.allowLocalScans,
       maxPages: options.maxPages,
+      authHeaders: options.authHeaders,
+      probeMedia: options.probeMedia,
       onProgress
     });
   } else {
@@ -2798,6 +5560,8 @@ async function runDualModeAudit(rawUrl, options = {}) {
       auditResult = await runPlaywrightAudit(validated.normalizedUrl, {
         allowLocalScans: options.allowLocalScans,
         maxPages: options.maxPages,
+        authHeaders: options.authHeaders,
+        probeMedia: options.probeMedia,
         onProgress
       });
     } catch (err) {
@@ -2813,6 +5577,8 @@ async function runDualModeAudit(rawUrl, options = {}) {
         auditResult = await runHttpCheerioAudit(validated.normalizedUrl, {
           allowLocalScans: options.allowLocalScans,
           maxPages: options.maxPages,
+          authHeaders: options.authHeaders,
+          probeMedia: options.probeMedia,
           onProgress
         });
       } else {
@@ -2827,7 +5593,12 @@ async function runDualModeAudit(rawUrl, options = {}) {
     auditResult.screenshots ?? [],
     {
       detectedStack: auditResult.detectedStack,
-      unassessedCategories: auditResult.unassessedCategories
+      unassessedCategories: auditResult.unassessedCategories,
+      webVitals: auditResult.webVitals,
+      mediaSummary: auditResult.mediaSummary,
+      linkSummary: auditResult.linkSummary,
+      a11ySummary: auditResult.a11ySummary,
+      authHeaderNamesUsed: auditResult.authHeaderNamesUsed
     }
   );
   const durationMs = Math.max(1, Date.now() - startTime);
@@ -3156,9 +5927,9 @@ Remediation: ${issue.remediation}`
 
 // eval/evalRunner.ts
 import http from "node:http";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import fs3 from "node:fs";
+import os2 from "node:os";
+import path3 from "node:path";
 async function startTempHttpServer(handler) {
   const srv = http.createServer(handler);
   await new Promise((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
@@ -3174,7 +5945,7 @@ async function runShipCheckEvalSuite(benchmarks = DEFAULT_POLICY_BENCHMARKS) {
   const suiteStart = Date.now();
   const prevFallback = process.env.FORCE_HTTP_FALLBACK;
   process.env.FORCE_HTTP_FALLBACK = "true";
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "shipcheck-eval-"));
+  const tmpRoot = fs3.mkdtempSync(path3.join(os2.tmpdir(), "shipcheck-eval-"));
   const seenKeysSafe = /* @__PURE__ */ new Set();
   let killActiveSafe = false;
   const fixtureServer = await startTempHttpServer((req, res) => {
@@ -3303,12 +6074,12 @@ async function runShipCheckEvalSuite(benchmarks = DEFAULT_POLICY_BENCHMARKS) {
     return report;
   }
   try {
-    const vulnRepo = path.join(tmpRoot, "vuln-repo");
-    fs.mkdirSync(path.join(vulnRepo, "src"), { recursive: true });
+    const vulnRepo = path3.join(tmpRoot, "vuln-repo");
+    fs3.mkdirSync(path3.join(vulnRepo, "src"), { recursive: true });
     const fakeKey = ["sk", "live", "eval99887766554433221100zz"].join("_");
     const dynEval = ["ev", "al"].join("");
-    fs.writeFileSync(
-      path.join(vulnRepo, "src", "bad.ts"),
+    fs3.writeFileSync(
+      path3.join(vulnRepo, "src", "bad.ts"),
       `export const k = "${fakeKey}"; export const x = (s: string) => ${dynEval}(s);
 `
     );
@@ -3357,9 +6128,9 @@ async function runShipCheckEvalSuite(benchmarks = DEFAULT_POLICY_BENCHMARKS) {
       },
       "code/hardcoded-stripe-secret"
     );
-    const cleanRepo = path.join(tmpRoot, "clean-repo");
-    fs.mkdirSync(path.join(cleanRepo, "src"), { recursive: true });
-    fs.writeFileSync(path.join(cleanRepo, "src", "ok.ts"), "export const healthy = true;\n");
+    const cleanRepo = path3.join(tmpRoot, "clean-repo");
+    fs3.mkdirSync(path3.join(cleanRepo, "src"), { recursive: true });
+    fs3.writeFileSync(path3.join(cleanRepo, "src", "ok.ts"), "export const healthy = true;\n");
     const devCleanReadyReport = {
       schemaVersion: "1.0.0",
       id: "eval_dev_ready",
@@ -3719,7 +6490,7 @@ async function runShipCheckEvalSuite(benchmarks = DEFAULT_POLICY_BENCHMARKS) {
     );
   } finally {
     await fixtureServer.close();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs3.rmSync(tmpRoot, { recursive: true, force: true });
     if (prevFallback === void 0) delete process.env.FORCE_HTTP_FALLBACK;
     else process.env.FORCE_HTTP_FALLBACK = prevFallback;
   }
@@ -3774,17 +6545,17 @@ function collectFiles(rootDir) {
   function walk(dir) {
     let entries;
     try {
-      entries = fs2.readdirSync(dir, { withFileTypes: true });
+      entries = fs4.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
       if (IGNORED_DIRS.has(entry.name)) continue;
-      const fullPath = path2.join(dir, entry.name);
+      const fullPath = path4.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(fullPath);
       } else if (entry.isFile()) {
-        const ext = path2.extname(entry.name).toLowerCase();
+        const ext = path4.extname(entry.name).toLowerCase();
         if (CODE_EXTENSIONS.has(ext) || entry.name === "package.json") {
           results.push(fullPath);
         }
@@ -3807,10 +6578,10 @@ function findLineNumber(content, index) {
 }
 function detectRepoStack(rootDir, relFiles) {
   const stack = /* @__PURE__ */ new Set();
-  const pkgPath = path2.join(rootDir, "package.json");
-  if (fs2.existsSync(pkgPath)) {
+  const pkgPath = path4.join(rootDir, "package.json");
+  if (fs4.existsSync(pkgPath)) {
     try {
-      const pkg = JSON.parse(fs2.readFileSync(pkgPath, "utf8"));
+      const pkg = JSON.parse(fs4.readFileSync(pkgPath, "utf8"));
       const deps = { ...pkg.dependencies || {}, ...pkg.devDependencies || {} };
       if (deps.react) stack.add("React");
       if (deps.next) stack.add("Next.js");
@@ -3827,7 +6598,71 @@ function detectRepoStack(rootDir, relFiles) {
   if (relFiles.some((f) => f.endsWith(".tsx") || f.endsWith(".ts"))) {
     stack.add("TypeScript");
   }
+  if (fs4.existsSync(path4.join(rootDir, "pyproject.toml")) || fs4.existsSync(path4.join(rootDir, "requirements.txt"))) {
+    stack.add("Python");
+  }
+  if (fs4.existsSync(path4.join(rootDir, "go.mod"))) {
+    stack.add("Go");
+  }
+  if (fs4.existsSync(path4.join(rootDir, "Cargo.toml"))) {
+    stack.add("Rust");
+  }
   return Array.from(stack).slice(0, 8);
+}
+var IGNORED_ENV_KEYS = /* @__PURE__ */ new Set([
+  "NODE_ENV",
+  "VITEST",
+  "PORT",
+  "HOME",
+  "PATH",
+  "PWD",
+  "CI",
+  "VERCEL",
+  "TZ",
+  "TERM",
+  "HOSTNAME",
+  "SHELL",
+  "TMPDIR",
+  "USER",
+  "npm_package_version",
+  "FORCE_HTTP_FALLBACK",
+  "TEST_AUTH_BYPASS",
+  "PLAYWRIGHT_BROWSERS_PATH",
+  "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH",
+  "MCP_URL",
+  "DEV",
+  "PROD",
+  "MODE",
+  "SSR",
+  "BASE_URL",
+  "DISABLE_HMR"
+]);
+function commandExists(cmd) {
+  try {
+    execFileSync("which", [cmd], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function collectBundleFiles(dir, out = []) {
+  if (!fs4.existsSync(dir) || out.length >= 40) return out;
+  let entries;
+  try {
+    entries = fs4.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (out.length >= 40) break;
+    const full = path4.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectBundleFiles(full, out);
+    } else if (entry.isFile() && /\.(?:js|mjs|html)$/i.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
 }
 function computeTargetFingerprint(rootDir) {
   const hash = crypto5.createHash("sha256");
@@ -3859,8 +6694,8 @@ function computeTargetFingerprint(rootDir) {
   } catch {
     const files = collectFiles(rootDir).sort();
     for (const file of files) {
-      const stat = fs2.statSync(file);
-      hash.update(`${path2.relative(rootDir, file)}:${stat.size}:${stat.mtimeMs}
+      const stat = fs4.statSync(file);
+      hash.update(`${path4.relative(rootDir, file)}:${stat.size}:${stat.mtimeMs}
 `);
     }
     return `fs:${hash.digest("hex").slice(0, 16)}`;
@@ -3868,10 +6703,11 @@ function computeTargetFingerprint(rootDir) {
 }
 function scanCodebaseDirectory(rootDir) {
   const absFiles = collectFiles(rootDir);
-  const relFiles = absFiles.map((f) => path2.relative(rootDir, f).replace(/\\/g, "/"));
+  const relFiles = absFiles.map((f) => path4.relative(rootDir, f).replace(/\\/g, "/"));
   const detectedStack = detectRepoStack(rootDir, relFiles);
   const findings = [];
   const passedChecks = [];
+  const referencedEnvVars = /* @__PURE__ */ new Map();
   let hasReactRoot = false;
   let hasErrorBoundary = false;
   let hasBackendServer = false;
@@ -3914,7 +6750,7 @@ function scanCodebaseDirectory(rootDir) {
     const relPath = relFiles[idx];
     if (relPath === "package.json") continue;
     codeFilesCount += 1;
-    const content = fs2.readFileSync(absPath, "utf8");
+    const content = fs4.readFileSync(absPath, "utf8");
     const lines = content.split("\n");
     const skipSecurityExamples = isTestOrScannerDefinition(relPath);
     if (relPath.endsWith("src/App.tsx") || relPath.endsWith("src/main.tsx")) {
@@ -4079,6 +6915,300 @@ function scanCodebaseDirectory(rootDir) {
           });
         }
       }
+      if (/(?:stripe|billing|payment).{0,60}webhook|webhook.{0,60}(?:stripe|billing|payment)/i.test(content) && /(?:\.post\s*\(|export\s+async\s+function\s+POST)/.test(content) && /\b(?:req|request)\b/.test(content) && !/(?:constructEvent|stripe-signature|createHmac|timingSafeEqual|verifyWebhook)/i.test(content)) {
+        findings.push({
+          category: "SECURITY" /* SECURITY */,
+          severity: "CRITICAL" /* CRITICAL */,
+          title: "Payment/billing webhook handler lacks signature verification",
+          description: `${relPath} defines a billing/payment webhook handler without stripe-signature, HMAC, or constructEvent verification.`,
+          remediation: "Verify webhook signatures using the provider SDK (e.g., stripe.webhooks.constructEvent) or HMAC with crypto.timingSafeEqual.",
+          pageUrl: `${relPath}:1`,
+          file: relPath,
+          line: 1,
+          evidence: {
+            ruleId: "code/unverified-webhook-signature",
+            confidence: "medium",
+            isBlocker: true
+          }
+        });
+      }
+      const publicDir = path4.join(rootDir, "public");
+      if (fs4.existsSync(publicDir) && /\.(?:tsx|jsx|html)$/.test(relPath)) {
+        const staticMediaRefRegex = /<(?:video|audio|source)\b[^>]*\b(?:src|poster)=["'](\/(?:assets|media|videos|audio|images|img)\/[^"'?$]+)["']/gi;
+        let mMatch;
+        while ((mMatch = staticMediaRefRegex.exec(content)) !== null) {
+          const assetUrlPath = mMatch[1];
+          const resolvedAsset = path4.join(publicDir, assetUrlPath.replace(/^\/+/, ""));
+          if (!fs4.existsSync(resolvedAsset)) {
+            const lineNum = findLineNumber(content, mMatch.index);
+            findings.push({
+              category: "BROKEN_ASSET" /* BROKEN_ASSET */,
+              severity: "WARNING" /* WARNING */,
+              title: `Missing local static media asset: ${assetUrlPath}`,
+              description: `${relPath}:${lineNum} references "${assetUrlPath}" which does not exist under public/.`,
+              remediation: `Add the missing media file at public${assetUrlPath} or update the src attribute.`,
+              pageUrl: `${relPath}:${lineNum}`,
+              file: relPath,
+              line: lineNum,
+              evidence: {
+                ruleId: "code/missing-local-media-asset",
+                confidence: "high"
+              }
+            });
+            break;
+          }
+        }
+      }
+      const envRefRegex = /\b(?:process\.env|import\.meta\.env)\.([A-Z][A-Z0-9_]*)\b/g;
+      let envMatch;
+      while ((envMatch = envRefRegex.exec(content)) !== null) {
+        const key = envMatch[1];
+        if (!IGNORED_ENV_KEYS.has(key) && !referencedEnvVars.has(key)) {
+          referencedEnvVars.set(key, { file: relPath, line: findLineNumber(content, envMatch.index) });
+        }
+      }
+      if (/^(?:src|app|pages|components)\//.test(relPath)) {
+        const localUrlRegex = /\b(?:fetch|axios(?:\.\w+)?)\s*\(\s*['"`](https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?[^'"`]*)['"`]/g;
+        const localMatch = localUrlRegex.exec(content);
+        if (localMatch) {
+          const lineNum = findLineNumber(content, localMatch.index);
+          if (!lines[lineNum - 1]?.includes("shipcheck-ignore")) {
+            findings.push({
+              category: "NETWORK" /* NETWORK */,
+              severity: "WARNING" /* WARNING */,
+              title: "Hardcoded localhost API URL in client code",
+              description: `${relPath}:${lineNum} calls "${localMatch[1]}" directly, which breaks in deployed environments.`,
+              remediation: "Use relative API routes (/api/...) or an environment-driven base URL (VITE_API_URL).",
+              pageUrl: `${relPath}:${lineNum}`,
+              file: relPath,
+              line: lineNum,
+              evidence: {
+                ruleId: "code/client-localhost-url",
+                confidence: "high"
+              }
+            });
+          }
+        }
+      }
+      const expressMutatingRegex = /\brouter\.(post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]\s*,([\s\S]{0,320}?)\{/g;
+      let routeMatch;
+      while ((routeMatch = expressMutatingRegex.exec(content)) !== null) {
+        const method = routeMatch[1].toUpperCase();
+        const routePath = routeMatch[2];
+        const middlewareHeader = routeMatch[3] || "";
+        const lineNum = findLineNumber(content, routeMatch.index);
+        if (lines[lineNum - 1]?.includes("shipcheck-ignore")) continue;
+        const isSensitiveRoute = /\/(?:admin|billing|checkout|portal|projects|users|account|delete|rotate-token)\b/i.test(routePath) && !/webhook/i.test(routePath);
+        if (!isSensitiveRoute) continue;
+        const bodySnippet = content.slice(routeMatch.index, routeMatch.index + 600);
+        const hasGuard = /\b(?:requireAuth|optionalAuth|authenticate|verifyToken|verifyAuth|isAdmin|protect|withAuth|verifyMcpBearerToken)\b/.test(
+          `${middlewareHeader}
+${bodySnippet}`
+        ) || /req\.headers\.authorization/i.test(bodySnippet);
+        if (!hasGuard) {
+          findings.push({
+            category: "SECURITY" /* SECURITY */,
+            severity: "WARNING" /* WARNING */,
+            title: `Mutating route ${method} ${routePath} appears to lack auth middleware`,
+            description: `${relPath}:${lineNum} defines ${method} ${routePath} without recognizable auth middleware or Authorization verification.`,
+            remediation: "Attach authentication and ownership/role verification middleware before processing mutations.",
+            pageUrl: `${relPath}:${lineNum}`,
+            file: relPath,
+            line: lineNum,
+            evidence: {
+              ruleId: "code/unprotected-mutating-route",
+              confidence: "medium"
+            }
+          });
+          break;
+        }
+      }
+      if (/(?:^|\/)app\/api\/.*\/route\.[tj]sx?$/.test(relPath)) {
+        const nextMutating = /\bexport\s+async\s+function\s+(POST|PUT|PATCH|DELETE)\b/.exec(content);
+        const isSensitiveNext = /\/api\/(?:admin|billing|checkout|portal|projects|users|account|delete)\b/i.test(
+          relPath
+        );
+        if (nextMutating && isSensitiveNext) {
+          const hasNextGuard = /\b(?:getServerSession|currentUser|requireAuth|verifyIdToken|getToken|stripe-signature|constructEvent)\b/.test(
+            content
+          ) || /\bauth\s*\(/.test(content) || /headers\(\)\.get\(['"]authorization/i.test(content);
+          if (!hasNextGuard) {
+            const lineNum = findLineNumber(content, nextMutating.index);
+            if (!lines[lineNum - 1]?.includes("shipcheck-ignore")) {
+              findings.push({
+                category: "SECURITY" /* SECURITY */,
+                severity: "WARNING" /* WARNING */,
+                title: `Next.js API handler ${nextMutating[1]} ${relPath} lacks auth verification`,
+                description: `${relPath}:${lineNum} exports a mutating ${nextMutating[1]} handler on a sensitive route without session/token verification.`,
+                remediation: "Validate user session or bearer token at the top of the route handler before mutating data.",
+                pageUrl: `${relPath}:${lineNum}`,
+                file: relPath,
+                line: lineNum,
+                evidence: {
+                  ruleId: "code/unprotected-mutating-route",
+                  confidence: "medium"
+                }
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  const envExamplePath = path4.join(rootDir, ".env.example");
+  const gitignorePath = path4.join(rootDir, ".gitignore");
+  if (fs4.existsSync(envExamplePath)) {
+    const rawExample = fs4.readFileSync(envExamplePath, "utf8");
+    const exampleKeys = /* @__PURE__ */ new Set();
+    for (const m of rawExample.matchAll(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/gm)) {
+      if (m[1]) exampleKeys.add(m[1]);
+    }
+    const missingFromExample = Array.from(referencedEnvVars.entries()).filter(
+      ([k]) => !exampleKeys.has(k)
+    );
+    if (missingFromExample.length > 0) {
+      const [firstKey, firstLoc] = missingFromExample[0];
+      const keyList = missingFromExample.map(([k]) => k).slice(0, 6).join(", ");
+      findings.push({
+        category: "NETWORK" /* NETWORK */,
+        severity: "WARNING" /* WARNING */,
+        title: `Undocumented environment variable(s) missing from .env.example (${missingFromExample.length})`,
+        description: `Code references ${keyList}${missingFromExample.length > 6 ? ", ..." : ""} (first seen in ${firstLoc.file}:${firstLoc.line}), which ${missingFromExample.length === 1 ? "is" : "are"} missing from .env.example.`,
+        remediation: `Add ${firstKey}= (without secret values) to .env.example so deploys and teammates know required config.`,
+        pageUrl: ".env.example:1",
+        file: ".env.example",
+        line: 1,
+        evidence: {
+          ruleId: "code/env-var-missing-in-example",
+          confidence: "high",
+          missingKeys: missingFromExample.map(([k]) => k)
+        }
+      });
+    } else if (referencedEnvVars.size > 0) {
+      passedChecks.push("Environment variables match .env.example");
+    }
+  }
+  if (fs4.existsSync(gitignorePath) && (fs4.existsSync(envExamplePath) || fs4.existsSync(path4.join(rootDir, ".env")))) {
+    const gitignoreRaw = fs4.readFileSync(gitignorePath, "utf8");
+    if (!/^\s*\.env(?:\*|\.|\/|$)/m.test(gitignoreRaw)) {
+      findings.push({
+        category: "SECURITY" /* SECURITY */,
+        severity: "WARNING" /* WARNING */,
+        title: ".gitignore does not explicitly ignore .env files",
+        description: "Repository defines .env configuration without a .env / .env* entry in .gitignore.",
+        remediation: "Add `.env` and `.env.*` (with `!.env.example`) to .gitignore.",
+        pageUrl: ".gitignore:1",
+        file: ".gitignore",
+        line: 1,
+        evidence: {
+          ruleId: "code/env-not-gitignored",
+          confidence: "high"
+        }
+      });
+    }
+  }
+  const distDir = path4.join(rootDir, "dist");
+  if (fs4.existsSync(distDir)) {
+    const bundleFiles = collectBundleFiles(distDir);
+    const bundleSecretRegexes = [
+      { label: "Stripe secret key", regex: /['"`]sk_live_[A-Za-z0-9]{16,}['"`]/ },
+      { label: "Stripe webhook secret", regex: /['"`]whsec_[A-Za-z0-9]{20,}['"`]/ },
+      { label: "AWS access key ID", regex: /['"`]AKIA[0-9A-Z]{16}['"`]/ },
+      { label: "GitHub token", regex: /['"`]ghp_[A-Za-z0-9]{20,}['"`]/ },
+      { label: "PEM private key block", regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+      { label: "Supabase service role key", regex: /\bSUPABASE_SERVICE_ROLE_KEY\b/ }
+    ];
+    let bundleLeakDetected = false;
+    for (const bundleFile of bundleFiles) {
+      const stat = fs4.statSync(bundleFile);
+      if (stat.size > 2 * 1024 * 1024) continue;
+      const bundleContent = fs4.readFileSync(bundleFile, "utf8");
+      for (const pat of bundleSecretRegexes) {
+        const match = pat.regex.exec(bundleContent);
+        if (match) {
+          bundleLeakDetected = true;
+          const relBundle = path4.relative(rootDir, bundleFile).replace(/\\/g, "/");
+          findings.push({
+            category: "SECURITY" /* SECURITY */,
+            severity: "CRITICAL" /* CRITICAL */,
+            title: `Leaked ${pat.label} in built client bundle (${relBundle})`,
+            description: `Built output ${relBundle} contains ${pat.label} (${maskValue(match[0])}), exposing it publicly to every browser visitor.`,
+            remediation: "Remove server secrets from client-bundled code/VITE_ env vars, rotate the key, and rebuild dist/.",
+            pageUrl: `${relBundle}:1`,
+            file: relBundle,
+            line: 1,
+            evidence: {
+              ruleId: "code/bundle-secret-leak",
+              confidence: "high",
+              isBlocker: true,
+              maskedPreview: maskValue(match[0])
+            }
+          });
+          break;
+        }
+      }
+      if (bundleLeakDetected) break;
+    }
+    if (!bundleLeakDetected && bundleFiles.length > 0) {
+      passedChecks.push("Built client bundle free of leaked secret prefixes");
+    }
+  }
+  try {
+    const trackedEnvOut = execFileSync(
+      "git",
+      ["ls-files", "--", ".env", ".env.*"],
+      { cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+    ).trim();
+    const trackedSecrets = trackedEnvOut.split("\n").map((s) => s.trim()).filter((s) => s && !/\.(?:example|sample|template)$/i.test(s));
+    if (trackedSecrets.length > 0) {
+      findings.push({
+        category: "SECURITY" /* SECURITY */,
+        severity: "CRITICAL" /* CRITICAL */,
+        title: `Environment secret file tracked in Git (${trackedSecrets[0]})`,
+        description: `${trackedSecrets.join(", ")} is committed to git history instead of ignored.`,
+        remediation: "Remove the file from git index (git rm --cached), add .env* to .gitignore, and rotate exposed keys.",
+        pageUrl: trackedSecrets[0],
+        file: trackedSecrets[0],
+        line: 1,
+        evidence: {
+          ruleId: "code/env-file-tracked-in-git",
+          confidence: "high",
+          isBlocker: true
+        }
+      });
+    } else {
+      passedChecks.push("No .env secret files tracked in Git");
+    }
+  } catch {
+  }
+  const pkgFilePath = path4.join(rootDir, "package.json");
+  if (fs4.existsSync(pkgFilePath)) {
+    try {
+      const pkgJson = JSON.parse(fs4.readFileSync(pkgFilePath, "utf8"));
+      const hasDeps = Object.keys(pkgJson.dependencies ?? {}).length > 0 || Object.keys(pkgJson.devDependencies ?? {}).length > 0;
+      if (hasDeps) {
+        const lockfiles = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
+        const hasLockfile = lockfiles.some((lf) => fs4.existsSync(path4.join(rootDir, lf)));
+        if (!hasLockfile) {
+          findings.push({
+            category: "NETWORK" /* NETWORK */,
+            severity: "WARNING" /* WARNING */,
+            title: "Missing dependency lockfile (package-lock.json / pnpm-lock.yaml / yarn.lock)",
+            description: "package.json declares dependencies without a lockfile, making CI/production installs non-deterministic.",
+            remediation: "Commit a lockfile generated by npm, pnpm, yarn, or bun.",
+            pageUrl: "package.json:1",
+            file: "package.json",
+            line: 1,
+            evidence: {
+              ruleId: "code/missing-lockfile",
+              confidence: "high"
+            }
+          });
+        } else {
+          passedChecks.push("Deterministic dependency lockfile committed");
+        }
+      }
+    } catch {
     }
   }
   if (hasReactRoot && !hasErrorBoundary) {
@@ -4210,11 +7340,11 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
     }
   }
   for (const sarifPath of options.ingestFiles ?? []) {
-    const resolved = path2.resolve(process.cwd(), sarifPath);
-    if (!fs2.existsSync(resolved)) {
+    const resolved = path4.resolve(process.cwd(), sarifPath);
+    if (!fs4.existsSync(resolved)) {
       throw new Error(`SARIF file not found: ${resolved}`);
     }
-    const parsed = parseSarifToAuditData(JSON.parse(fs2.readFileSync(resolved, "utf8")), {
+    const parsed = parseSarifToAuditData(JSON.parse(fs4.readFileSync(resolved, "utf8")), {
       domain: "development",
       capturedAt: startedAt
     });
@@ -4242,11 +7372,28 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
     }
   ];
   if (options.runNative) {
-    const pkgPath = path2.join(rootDir, "package.json");
-    const pkgScripts = fs2.existsSync(pkgPath) ? JSON.parse(fs2.readFileSync(pkgPath, "utf8")).scripts || {} : {};
+    const pkgPath = path4.join(rootDir, "package.json");
+    const pkgScripts = fs4.existsSync(pkgPath) ? JSON.parse(fs4.readFileSync(pkgPath, "utf8")).scripts || {} : {};
+    const hasPython = fs4.existsSync(path4.join(rootDir, "pyproject.toml")) || fs4.existsSync(path4.join(rootDir, "requirements.txt"));
+    const hasGo = fs4.existsSync(path4.join(rootDir, "go.mod"));
+    const hasRust = fs4.existsSync(path4.join(rootDir, "Cargo.toml"));
+    let typecheckCmd = null;
     if (pkgScripts.lint) {
+      typecheckCmd = { bin: "npm", args: ["run", "lint"], label: "npm run lint", locator: "package.json#scripts.lint" };
+    } else if (pkgScripts.typecheck) {
+      typecheckCmd = { bin: "npm", args: ["run", "typecheck"], label: "npm run typecheck", locator: "package.json#scripts.typecheck" };
+    } else if (fs4.existsSync(path4.join(rootDir, "tsconfig.json"))) {
+      typecheckCmd = { bin: "npx", args: ["tsc", "--noEmit"], label: "npx tsc --noEmit", locator: "tsconfig.json" };
+    } else if (hasGo && commandExists("go")) {
+      typecheckCmd = { bin: "go", args: ["vet", "./..."], label: "go vet ./...", locator: "go.mod" };
+    } else if (hasRust && commandExists("cargo")) {
+      typecheckCmd = { bin: "cargo", args: ["check"], label: "cargo check", locator: "Cargo.toml" };
+    } else if (hasPython && commandExists("ruff")) {
+      typecheckCmd = { bin: "ruff", args: ["check", "."], label: "ruff check .", locator: "pyproject.toml" };
+    }
+    if (typecheckCmd) {
       try {
-        execFileSync("npm", ["run", "lint"], {
+        execFileSync(typecheckCmd.bin, typecheckCmd.args, {
           cwd: rootDir,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"]
@@ -4254,15 +7401,15 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
         evidence.push({
           id: "ev_native_typecheck",
           kind: "tool",
-          source: "npm run lint",
+          source: typecheckCmd.label,
           capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
-          locator: "package.json#scripts.lint",
-          excerpt: "TypeScript check exited with code 0.",
+          locator: typecheckCmd.locator,
+          excerpt: `${typecheckCmd.label} exited with code 0.`,
           confidence: "high"
         });
         checks.push({
           id: "dev/typecheck",
-          title: "Project TypeScript check",
+          title: "Project TypeScript / static check",
           domain: "development",
           required: true,
           status: "passed",
@@ -4273,9 +7420,9 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
         evidence.push({
           id: "ev_native_typecheck_err",
           kind: "tool",
-          source: "npm run lint",
+          source: typecheckCmd.label,
           capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
-          locator: "package.json#scripts.lint",
+          locator: typecheckCmd.locator,
           excerpt: errOut,
           confidence: "high"
         });
@@ -4283,18 +7430,18 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
           id: "f_dev_typecheck",
           ruleId: "dev/typecheck-failed",
           domain: "development",
-          title: "Project typecheck failed",
+          title: `Project check failed (${typecheckCmd.label})`,
           description: errOut,
           severity: "critical",
           confidence: "high",
           blocker: true,
           evidenceIds: ["ev_native_typecheck_err"],
-          remediation: "Resolve TypeScript errors reported by npm run lint.",
-          verificationCriteria: ["npm run lint exits with code 0."]
+          remediation: `Resolve errors reported by ${typecheckCmd.label}.`,
+          verificationCriteria: [`${typecheckCmd.label} exits with code 0.`]
         });
         checks.push({
           id: "dev/typecheck",
-          title: "Project TypeScript check",
+          title: "Project TypeScript / static check",
           domain: "development",
           required: true,
           status: "failed",
@@ -4304,16 +7451,26 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
     } else {
       checks.push({
         id: "dev/typecheck",
-        title: "Project TypeScript check",
+        title: "Project TypeScript / static check",
         domain: "development",
         required: false,
         status: "not_applicable",
         evidenceIds: ["ev_static_scan"]
       });
     }
+    let testCmd = null;
     if (pkgScripts.test) {
+      testCmd = { bin: "npm", args: ["test"], label: "npm test", locator: "package.json#scripts.test" };
+    } else if (hasGo && commandExists("go")) {
+      testCmd = { bin: "go", args: ["test", "./..."], label: "go test ./...", locator: "go.mod" };
+    } else if (hasRust && commandExists("cargo")) {
+      testCmd = { bin: "cargo", args: ["test"], label: "cargo test", locator: "Cargo.toml" };
+    } else if ((hasPython || fs4.existsSync(path4.join(rootDir, "pytest.ini"))) && commandExists("pytest")) {
+      testCmd = { bin: "pytest", args: ["-q"], label: "pytest -q", locator: "pytest" };
+    }
+    if (testCmd) {
       try {
-        execFileSync("npm", ["test"], {
+        execFileSync(testCmd.bin, testCmd.args, {
           cwd: rootDir,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"]
@@ -4321,10 +7478,10 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
         evidence.push({
           id: "ev_native_test",
           kind: "tool",
-          source: "npm test",
+          source: testCmd.label,
           capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
-          locator: "package.json#scripts.test",
-          excerpt: "Test suite passed with exit code 0.",
+          locator: testCmd.locator,
+          excerpt: `${testCmd.label} passed with exit code 0.`,
           confidence: "high"
         });
         checks.push({
@@ -4340,9 +7497,9 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
         evidence.push({
           id: "ev_native_test_err",
           kind: "tool",
-          source: "npm test",
+          source: testCmd.label,
           capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
-          locator: "package.json#scripts.test",
+          locator: testCmd.locator,
           excerpt: errOut,
           confidence: "high"
         });
@@ -4350,14 +7507,14 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
           id: "f_dev_test",
           ruleId: "dev/tests-failed",
           domain: "development",
-          title: "Automated test suite failed",
+          title: `Automated test suite failed (${testCmd.label})`,
           description: errOut,
           severity: "critical",
           confidence: "high",
           blocker: true,
           evidenceIds: ["ev_native_test_err"],
-          remediation: "Fix failing tests and re-run npm test.",
-          verificationCriteria: ["npm test exits with code 0."]
+          remediation: `Fix failing tests and re-run ${testCmd.label}.`,
+          verificationCriteria: [`${testCmd.label} exits with code 0.`]
         });
         checks.push({
           id: "dev/test-suite",
@@ -4376,7 +7533,7 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
         required: true,
         status: "unassessed",
         evidenceIds: [],
-        reason: "No test script found in package.json."
+        reason: "No supported test runner or script found (npm test / pytest / go test / cargo test)."
       });
     }
   } else {
@@ -4386,7 +7543,7 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
     checks.push(
       {
         id: "dev/typecheck",
-        title: "Project TypeScript check",
+        title: "Project TypeScript / static check",
         domain: "development",
         required: true,
         status: "unassessed",
@@ -4428,23 +7585,162 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
   };
 }
 function getLocalStoreDir(rootDir) {
-  return path2.join(rootDir, ".shipcheck");
+  return path4.join(rootDir, ".shipcheck");
+}
+async function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net2.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+async function waitForHttpReady(baseUrl, child, getLogs, timeoutMs = 25e3) {
+  const deadline = Date.now() + timeoutMs;
+  const probeUrls = [`${baseUrl}/api/health`, `${baseUrl}/`];
+  let exitInfo = null;
+  child.once("exit", (code, signal) => {
+    exitInfo = `code=${code ?? "null"} signal=${signal ?? "none"}`;
+  });
+  while (Date.now() < deadline) {
+    if (exitInfo) {
+      throw new Error(`Local app exited before becoming ready (${exitInfo}). Output:
+${getLogs()}`);
+    }
+    for (const url of probeUrls) {
+      try {
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 1500);
+        const res = await fetch(url, { method: "GET", signal: controller.signal });
+        clearTimeout(t);
+        if (res.status < 500) {
+          return;
+        }
+      } catch {
+      }
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  throw new Error(`Timed out waiting for local app at ${baseUrl}. Recent output:
+${getLogs()}`);
+}
+async function withBootedLocalApp(rootDir, customStartCmd, fn) {
+  const port = await findFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let bin = "sh";
+  let args = [];
+  if (customStartCmd && customStartCmd.trim()) {
+    bin = "sh";
+    args = ["-c", customStartCmd.trim()];
+  } else {
+    const pkgPath = path4.join(rootDir, "package.json");
+    if (!fs4.existsSync(pkgPath)) {
+      throw new Error('Cannot auto-detect start command without package.json; pass --start "<cmd>".');
+    }
+    const pkg = JSON.parse(fs4.readFileSync(pkgPath, "utf8"));
+    const scripts = pkg.scripts ?? {};
+    const hasBuiltDist = fs4.existsSync(path4.join(rootDir, "dist", "index.html"));
+    if (hasBuiltDist && scripts.start) {
+      bin = "npm";
+      args = ["start"];
+    } else if (scripts.dev) {
+      bin = "npm";
+      const devScript = scripts.dev.trim();
+      if (/^vite(?:\s|$)/i.test(devScript)) {
+        args = ["run", "dev", "--", "--port", String(port), "--host", "127.0.0.1"];
+      } else if (/^next\s+dev(?:\s|$)/i.test(devScript)) {
+        args = ["run", "dev", "--", "-p", String(port), "-H", "127.0.0.1"];
+      } else {
+        args = ["run", "dev"];
+      }
+    } else if (scripts.start) {
+      bin = "npm";
+      args = ["start"];
+    } else {
+      throw new Error('No "dev" or "start" script found in package.json; pass --start "<cmd>".');
+    }
+  }
+  const logLines = [];
+  const appendLog = (chunk) => {
+    const parts = chunk.toString("utf8").split("\n").filter(Boolean);
+    for (const line of parts) {
+      logLines.push(line);
+      if (logLines.length > 25) logLines.shift();
+    }
+  };
+  const child = spawn(bin, args, {
+    cwd: rootDir,
+    detached: true,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      ALLOW_LOCAL_SCANS: "true",
+      DISABLE_HMR: "true",
+      ENABLE_DEMO_FIXTURE: process.env.ENABLE_DEMO_FIXTURE ?? "true"
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  child.stdout?.on("data", appendLog);
+  child.stderr?.on("data", appendLog);
+  try {
+    await waitForHttpReady(baseUrl, child, () => logLines.join("\n"));
+    return await fn(baseUrl);
+  } finally {
+    if (child.pid) {
+      try {
+        process.kill(-child.pid, "SIGTERM");
+      } catch {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+      }
+    }
+  }
+}
+function mergeDevAndWebsiteReports(devReport, webReport) {
+  const checks = [...devReport.checks, ...webReport.checks];
+  const findings = consolidateFindings([...devReport.findings, ...webReport.findings]);
+  return {
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    id: `audit_live_${crypto5.randomBytes(5).toString("hex")}`,
+    targetFingerprint: `${devReport.targetFingerprint}|${webReport.targetFingerprint}`,
+    domains: ["development", "website"],
+    policyVersion: DEFAULT_POLICY_VERSION,
+    verdict: evaluateAuditVerdict(checks, findings),
+    checks,
+    findings,
+    evidence: [...devReport.evidence, ...webReport.evidence],
+    limitations: Array.from(/* @__PURE__ */ new Set([...devReport.limitations, ...webReport.limitations])),
+    assumptions: Array.from(/* @__PURE__ */ new Set([...devReport.assumptions, ...webReport.assumptions])),
+    startedAt: devReport.startedAt,
+    completedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
 }
 function saveLocalAudit(rootDir, envelope) {
   const dir = getLocalStoreDir(rootDir);
-  const auditsDir = path2.join(dir, "audits");
-  fs2.mkdirSync(auditsDir, { recursive: true });
-  fs2.writeFileSync(path2.join(dir, "last-report.json"), JSON.stringify(envelope, null, 2));
-  fs2.writeFileSync(
-    path2.join(auditsDir, `${envelope.report.id}.json`),
+  const auditsDir = path4.join(dir, "audits");
+  fs4.mkdirSync(auditsDir, { recursive: true });
+  fs4.writeFileSync(path4.join(dir, "last-report.json"), JSON.stringify(envelope, null, 2));
+  fs4.writeFileSync(
+    path4.join(auditsDir, `${envelope.report.id}.json`),
     JSON.stringify(envelope, null, 2)
   );
 }
 function loadLocalAudit(rootDir, auditId) {
   const dir = getLocalStoreDir(rootDir);
-  const filePath = auditId ? path2.join(dir, "audits", `${path2.basename(auditId)}.json`) : path2.join(dir, "last-report.json");
-  if (!fs2.existsSync(filePath)) return null;
-  return JSON.parse(fs2.readFileSync(filePath, "utf8"));
+  const filePath = auditId ? path4.join(dir, "audits", `${path4.basename(auditId)}.json`) : path4.join(dir, "last-report.json");
+  if (!fs4.existsSync(filePath)) return null;
+  return JSON.parse(fs4.readFileSync(filePath, "utf8"));
 }
 function buildSyntheticScanRun(targetDir, result) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -4605,6 +7901,19 @@ function extractAllFlagValues(argv, flag) {
   }
   return values;
 }
+function parseHeaderFlags(values) {
+  if (values.length === 0) return void 0;
+  const raw = {};
+  for (const item of values) {
+    const idx = item.indexOf(":");
+    if (idx > 0) {
+      const key = item.slice(0, idx).trim();
+      const val = item.slice(idx + 1).trim();
+      if (key && val) raw[key] = val;
+    }
+  }
+  return sanitizeAuthHeaders(raw);
+}
 function extractPositionalArgs(argv) {
   const valueFlags = /* @__PURE__ */ new Set([
     "--format",
@@ -4613,13 +7922,18 @@ function extractPositionalArgs(argv) {
     "--policy",
     "--ingest",
     "--max-pages",
+    "--auth-header",
     "--competitor",
     "--segment",
+    "--stage",
     "--dev",
     "--web",
     "--biz",
     "--auto",
-    "--not-applicable"
+    "--not-applicable",
+    "--start",
+    "--url",
+    "--mcp-token"
   ]);
   const positionals = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -4637,24 +7951,25 @@ function printHelp() {
   console.log(`ShipCheck CLI \u2014 Evidence-First Verification Gate (Schema v${AUDIT_SCHEMA_VERSION})
 
 Quick Start:
-  npx .                         Static repo audit (safe; never runs repo scripts)
-  npx . --with-native           Full repo audit + lint/test suite
-  npx . https://your-app.com    Live website runtime audit
+  npx @brusnyak/shipcheck .     Static repo audit (safe; never runs repo scripts)
+  npx . --with-native           Full repo audit + native typecheck/test suite
+  npx . --live                  Static repo audit + boot app & run live Playwright audit
+  npx . https://your-app.com    Live website, video/audio & Web Vitals runtime audit
+  npx . audit business --idea "ai invoice reminder" --days 30
   npx . eval                    Run 16-case ground-truth verification eval suite
-  shipcheck .                   Run anywhere after "npm link"
 
 Commands:
-  shipcheck scan [dir] [--with-native] [--ingest <sarif>] [--format terminal|json|markdown|sarif]
+  shipcheck scan [dir] [--with-native] [--live] [--start "<cmd>"] [--url <url>] [--ingest <sarif>] [--format terminal|json|markdown|sarif]
   shipcheck verify --against <git-ref> [--with-native] [--format terminal|json|markdown]
-  shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--format terminal|json|markdown|sarif]
-  shipcheck audit business <offer.md|offer.json|url> [--competitor <url>] [--segment smb|mid_market|enterprise] [--allow-local]
-  shipcheck audit automation <workflow.json> [--execute-drills] [--allow-local]
-  shipcheck audit launch <target> [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
+  shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--format terminal|json|markdown|sarif]
+  shipcheck audit business [<offer.md|offer.json|url>] [--idea "<query>"] [--days <n>] [--competitor <url>] [--segment smb|mid_market|enterprise] [--stage launched|prelaunch|idea] [--allow-local]
+  shipcheck audit automation <workflow.json|mcp-url|dir> [--execute-drills] [--mcp-token <token>] [--allow-local]
+  shipcheck audit launch <target> [--live] [--start "<cmd>"] [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
   shipcheck eval [--format terminal|json]
   shipcheck ingest <sarif-file> [--format terminal|json|markdown]
   shipcheck gate [--policy release|standard|strict] [audit-id]
   shipcheck report [--format terminal|json|markdown|sarif] [audit-id]
-  shipcheck recheck [audit-id] [--with-native] [--format terminal|json|markdown]
+  shipcheck recheck [audit-id] [--with-native] [--execute-drills] [--format terminal|json|markdown]
 
 Exit codes:
   0  Policy passed (READY or allowed NEEDS WORK)
@@ -4665,7 +7980,7 @@ Exit codes:
 `);
 }
 function loadJsonReportOrNull(filePath) {
-  const parsed = JSON.parse(fs2.readFileSync(filePath, "utf8"));
+  const parsed = JSON.parse(fs4.readFileSync(filePath, "utf8"));
   if (parsed?.report && typeof parsed.report === "object" && Array.isArray(parsed.report.checks)) {
     return parsed.report;
   }
@@ -4686,8 +8001,14 @@ async function runCli(argv) {
   }
   const failOn = extractFlagValue(argv, "--fail-on") || "none";
   const runNative = argv.includes("--with-native");
+  const liveMode = argv.includes("--live") || Boolean(extractFlagValue(argv, "--start"));
+  const startCmd = extractFlagValue(argv, "--start");
+  const targetUrlFlag = extractFlagValue(argv, "--url");
+  const mcpToken = extractFlagValue(argv, "--mcp-token") || process.env.SHIPCHECK_MCP_TOKEN;
   const executeDrills = argv.includes("--execute-drills");
   const allowLocalScans = argv.includes("--allow-local") || process.env.ALLOW_LOCAL_SCANS === "true";
+  const probeMedia = !argv.includes("--no-media");
+  const authHeaders = parseHeaderFlags(extractAllFlagValues(argv, "--auth-header"));
   const saveEnabled = !argv.includes("--no-save");
   const ingestFiles = extractAllFlagValues(argv, "--ingest");
   const positionals = extractPositionalArgs(argv);
@@ -4741,8 +8062,8 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
     }
   }
   if (subcommand === "scan" || subcommand === "verify") {
-    const targetDir = path2.resolve(process.cwd(), args[0] || ".");
-    if (!fs2.existsSync(targetDir)) {
+    const targetDir = path4.resolve(process.cwd(), args[0] || ".");
+    if (!fs4.existsSync(targetDir)) {
       console.error(`Target directory does not exist: ${targetDir}`);
       return 2;
     }
@@ -4752,20 +8073,59 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
       return 2;
     }
     const staticResult = scanCodebaseDirectory(targetDir);
-    const { report, legacy } = buildDevelopmentAuditReport(targetDir, staticResult, {
+    const { report: devReport, legacy } = buildDevelopmentAuditReport(targetDir, staticResult, {
       ingestFiles,
       runNative,
       againstRef
     });
+    let report = devReport;
+    const maxPages = Number(extractFlagValue(argv, "--max-pages")) || 3;
+    if (liveMode || targetUrlFlag) {
+      try {
+        const runLiveCheck = async (urlToAudit, allowLocal) => {
+          const webStart = (/* @__PURE__ */ new Date()).toISOString();
+          const webOut = await runDualModeAudit(urlToAudit, {
+            allowLocalScans: allowLocal,
+            maxPages,
+            authHeaders,
+            probeMedia
+          });
+          return buildWebsiteAuditReport({
+            id: `audit_web_${crypto5.randomBytes(5).toString("hex")}`,
+            targetUrl: urlToAudit,
+            scanMode: webOut.scanMode,
+            issues: webOut.issues,
+            summary: webOut.summary,
+            pagesScanned: webOut.pagesScanned,
+            maxPages,
+            startedAt: webStart,
+            completedAt: (/* @__PURE__ */ new Date()).toISOString()
+          });
+        };
+        const webReport = targetUrlFlag ? await runLiveCheck(targetUrlFlag, allowLocalScans || /^https?:\/\/(?:127\.0\.0\.1|localhost)/i.test(targetUrlFlag)) : await withBootedLocalApp(targetDir, startCmd, (liveUrl) => runLiveCheck(liveUrl, true));
+        report = mergeDevAndWebsiteReports(devReport, webReport);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : "Live runtime verification failed.");
+        return 3;
+      }
+    }
     if (saveEnabled) {
       saveLocalAudit(targetDir, {
         command: "scan",
         target: targetDir,
         targetDir,
+        meta: {
+          liveMode,
+          startCmd,
+          liveUrl: targetUrlFlag,
+          maxPages,
+          probeMedia,
+          allowLocalScans
+        },
         report
       });
     }
-    outputAuditReport(report, path2.basename(targetDir), format, legacy, targetDir);
+    outputAuditReport(report, path4.basename(targetDir), format, legacy, targetDir);
     if (failOn === "critical" || failOn === "warning") {
       const hasCritical = report.findings.some((f) => f.blocker || f.severity === "critical");
       const hasWarning = report.findings.some((f) => f.severity === "medium" || f.severity === "high");
@@ -4778,14 +8138,16 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
   }
   if (subcommand === "audit") {
     const domain = args[0];
-    const target = args[1];
+    const ideaFlag = extractFlagValue(argv, "--idea");
+    const daysFlag = extractFlagValue(argv, "--days");
+    const target = args[1] || (domain === "business" && ideaFlag ? ideaFlag : void 0);
     if (!domain || !target) {
       console.error("Usage: shipcheck audit <website|development|business|automation|launch> <target>");
       return 2;
     }
     if (domain === "development") {
-      const targetDir = path2.resolve(process.cwd(), target);
-      if (!fs2.existsSync(targetDir)) {
+      const targetDir = path4.resolve(process.cwd(), target);
+      if (!fs4.existsSync(targetDir)) {
         console.error(`Target directory does not exist: ${targetDir}`);
         return 2;
       }
@@ -4797,13 +8159,16 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
       if (saveEnabled) {
         saveLocalAudit(process.cwd(), { command: "scan", target: targetDir, targetDir, report });
       }
-      outputAuditReport(report, path2.basename(targetDir), format, legacy, targetDir);
+      outputAuditReport(report, path4.basename(targetDir), format, legacy, targetDir);
       return exitCodeForVerdict(report.verdict, { findings: report.findings });
     }
     if (domain === "business") {
       try {
         const competitorFlags = extractAllFlagValues(argv, "--competitor");
         const segmentFlag = extractFlagValue(argv, "--segment");
+        const stageFlag = extractFlagValue(argv, "--stage");
+        const parsedDays = daysFlag ? Number(daysFlag) : void 0;
+        const lookbackDays = parsedDays && Number.isFinite(parsedDays) ? parsedDays : void 0;
         let bizInput;
         if (/^https?:\/\//i.test(target)) {
           bizInput = {
@@ -4811,21 +8176,47 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
             offerUrl: target
           };
         } else {
-          const resolved = path2.resolve(process.cwd(), target);
-          if (!fs2.existsSync(resolved)) {
+          const resolved = path4.resolve(process.cwd(), target);
+          if (fs4.existsSync(resolved) && fs4.statSync(resolved).isFile()) {
+            bizInput = parseBusinessOfferContent(fs4.readFileSync(resolved, "utf8"), path4.basename(resolved));
+          } else if (stageFlag === "idea" || Boolean(ideaFlag)) {
+            bizInput = {
+              targetLabel: ideaFlag || target,
+              ideaQuery: ideaFlag || target,
+              stage: "idea"
+            };
+          } else {
             console.error(`Business offer file not found: ${resolved}`);
             return 2;
           }
-          bizInput = parseBusinessOfferContent(fs2.readFileSync(resolved, "utf8"), path2.basename(resolved));
         }
+        const mergedCompetitors = competitorFlags.length > 0 ? [...bizInput.competitorUrls ?? [], ...competitorFlags] : bizInput.competitorUrls;
+        const effectiveStage = stageFlag || bizInput.stage || (ideaFlag ? "idea" : void 0);
+        const effectiveIdeaQuery = ideaFlag || bizInput.ideaQuery;
         const report = await runBusinessAudit({
           ...bizInput,
+          ...effectiveIdeaQuery ? { ideaQuery: effectiveIdeaQuery } : {},
+          ...lookbackDays || bizInput.lookbackDays ? { lookbackDays: lookbackDays ?? bizInput.lookbackDays } : {},
+          stage: effectiveStage,
           segment: segmentFlag || bizInput.segment,
-          competitorUrls: competitorFlags.length > 0 ? [...bizInput.competitorUrls ?? [], ...competitorFlags] : bizInput.competitorUrls,
-          allowLocalScans
+          competitorUrls: mergedCompetitors,
+          allowLocalScans,
+          authHeaders
         });
         if (saveEnabled) {
-          saveLocalAudit(process.cwd(), { command: "audit-business", target, report });
+          saveLocalAudit(process.cwd(), {
+            command: "audit-business",
+            target,
+            meta: {
+              stage: effectiveStage,
+              ideaQuery: effectiveIdeaQuery,
+              lookbackDays: lookbackDays ?? bizInput.lookbackDays,
+              segment: segmentFlag || bizInput.segment,
+              competitorUrls: mergedCompetitors,
+              allowLocalScans
+            },
+            report
+          });
         }
         outputAuditReport(report, target, format);
         return exitCodeForVerdict(report.verdict, { findings: report.findings });
@@ -4836,22 +8227,70 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
     }
     if (domain === "automation") {
       try {
-        const resolved = path2.resolve(process.cwd(), target);
-        if (!fs2.existsSync(resolved)) {
-          console.error(`Automation workflow JSON file not found: ${resolved}`);
-          return 2;
+        let report;
+        let displayLabel = target;
+        let storedTarget = target;
+        if (/^https?:\/\//i.test(target)) {
+          report = await auditMcpEndpoint(target, {
+            targetLabel: target,
+            allowLocalScans,
+            bearerToken: mcpToken,
+            authHeaders
+          });
+        } else {
+          const resolved = path4.resolve(process.cwd(), target);
+          if (!fs4.existsSync(resolved)) {
+            console.error(`Automation target not found: ${resolved}`);
+            return 2;
+          }
+          storedTarget = resolved;
+          if (fs4.statSync(resolved).isDirectory()) {
+            displayLabel = path4.basename(resolved);
+            report = await auditAgentCodebase(resolved, {
+              allowLocalScans,
+              mcpToken
+            });
+          } else {
+            const parsed = JSON.parse(fs4.readFileSync(resolved, "utf8"));
+            if ("mcpServers" in parsed && parsed.mcpServers && typeof parsed.mcpServers === "object") {
+              const httpEntries = Object.entries(parsed.mcpServers).filter(
+                ([, cfg]) => cfg?.url && /^https?:\/\//i.test(cfg.url)
+              );
+              if (httpEntries.length > 0 && httpEntries[0][1].url) {
+                displayLabel = `${httpEntries[0][0]} (${path4.basename(resolved)})`;
+                report = await auditMcpEndpoint(httpEntries[0][1].url, {
+                  targetLabel: httpEntries[0][0],
+                  allowLocalScans,
+                  bearerToken: mcpToken,
+                  authHeaders
+                });
+              } else {
+                report = await auditAgentCodebase(path4.dirname(resolved), {
+                  allowLocalScans,
+                  mcpToken
+                });
+              }
+            } else {
+              const workflow = parsed;
+              displayLabel = workflow.name || path4.basename(resolved);
+              report = await runAutomationAudit({
+                targetLabel: displayLabel,
+                workflow,
+                executeDrills,
+                allowLocalScans
+              });
+            }
+          }
         }
-        const workflow = JSON.parse(fs2.readFileSync(resolved, "utf8"));
-        const report = await runAutomationAudit({
-          targetLabel: workflow.name || path2.basename(resolved),
-          workflow,
-          executeDrills,
-          allowLocalScans
-        });
         if (saveEnabled) {
-          saveLocalAudit(process.cwd(), { command: "audit-automation", target: resolved, report });
+          saveLocalAudit(process.cwd(), {
+            command: "audit-automation",
+            target: storedTarget,
+            meta: { executeDrills, allowLocalScans, mcpToken },
+            report
+          });
         }
-        outputAuditReport(report, workflow.name || path2.basename(resolved), format);
+        outputAuditReport(report, displayLabel, format);
         return exitCodeForVerdict(report.verdict, { findings: report.findings });
       } catch (err) {
         console.error(err instanceof Error ? err.message : "Automation audit execution failed.");
@@ -4861,16 +8300,17 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
     if (domain === "launch") {
       try {
         const domainReports = [];
-        const devArg = extractFlagValue(argv, "--dev") ?? (!/^https?:\/\//i.test(target) && fs2.existsSync(path2.resolve(process.cwd(), target)) && fs2.statSync(path2.resolve(process.cwd(), target)).isDirectory() ? target : void 0);
+        const devArg = extractFlagValue(argv, "--dev") ?? (!/^https?:\/\//i.test(target) && fs4.existsSync(path4.resolve(process.cwd(), target)) && fs4.statSync(path4.resolve(process.cwd(), target)).isDirectory() ? target : void 0);
         const webArg = extractFlagValue(argv, "--web") ?? (/^https?:\/\//i.test(target) ? target : void 0);
         const bizArg = extractFlagValue(argv, "--biz");
         const autoArg = extractFlagValue(argv, "--auto");
         const notApplicable = extractAllFlagValues(argv, "--not-applicable").flatMap((v) => v.split(",")).map((s) => s.trim()).filter(
           (s) => ["development", "website", "business", "automation"].includes(s)
         );
+        const maxPages2 = Number(extractFlagValue(argv, "--max-pages")) || 3;
         if (devArg) {
-          const resolvedDev = path2.resolve(process.cwd(), devArg);
-          if (fs2.statSync(resolvedDev).isFile()) {
+          const resolvedDev = path4.resolve(process.cwd(), devArg);
+          if (fs4.statSync(resolvedDev).isFile()) {
             const loaded = loadJsonReportOrNull(resolvedDev);
             if (loaded) domainReports.push(loaded);
           } else {
@@ -4880,11 +8320,40 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
             );
           }
         }
+        if (!webArg && (liveMode || startCmd) && devArg && fs4.existsSync(path4.resolve(process.cwd(), devArg)) && fs4.statSync(path4.resolve(process.cwd(), devArg)).isDirectory()) {
+          const resolvedDevDir = path4.resolve(process.cwd(), devArg);
+          await withBootedLocalApp(resolvedDevDir, startCmd, async (liveUrl) => {
+            const webStart = (/* @__PURE__ */ new Date()).toISOString();
+            const webOut = await runDualModeAudit(liveUrl, {
+              allowLocalScans: true,
+              maxPages: maxPages2,
+              authHeaders,
+              probeMedia
+            });
+            domainReports.push(
+              buildWebsiteAuditReport({
+                id: `audit_web_${crypto5.randomBytes(5).toString("hex")}`,
+                targetUrl: liveUrl,
+                scanMode: webOut.scanMode,
+                issues: webOut.issues,
+                summary: webOut.summary,
+                pagesScanned: webOut.pagesScanned,
+                maxPages: maxPages2,
+                startedAt: webStart,
+                completedAt: (/* @__PURE__ */ new Date()).toISOString()
+              })
+            );
+          });
+        }
         if (webArg) {
           if (/^https?:\/\//i.test(webArg)) {
-            const maxPages2 = Number(extractFlagValue(argv, "--max-pages")) || 3;
             const webStart = (/* @__PURE__ */ new Date()).toISOString();
-            const webOut = await runDualModeAudit(webArg, { allowLocalScans, maxPages: maxPages2 });
+            const webOut = await runDualModeAudit(webArg, {
+              allowLocalScans,
+              maxPages: maxPages2,
+              authHeaders,
+              probeMedia
+            });
             domainReports.push(
               buildWebsiteAuditReport({
                 id: `audit_web_${crypto5.randomBytes(5).toString("hex")}`,
@@ -4899,46 +8368,64 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
               })
             );
           } else {
-            const loaded = loadJsonReportOrNull(path2.resolve(process.cwd(), webArg));
+            const loaded = loadJsonReportOrNull(path4.resolve(process.cwd(), webArg));
             if (loaded) domainReports.push(loaded);
           }
         }
         if (bizArg) {
           if (/^https?:\/\//i.test(bizArg)) {
             domainReports.push(
-              await runBusinessAudit({ targetLabel: bizArg, offerUrl: bizArg, allowLocalScans })
+              await runBusinessAudit({ targetLabel: bizArg, offerUrl: bizArg, allowLocalScans, authHeaders })
             );
           } else {
-            const resolvedBiz = path2.resolve(process.cwd(), bizArg);
-            const rawBiz = fs2.readFileSync(resolvedBiz, "utf8");
+            const resolvedBiz = path4.resolve(process.cwd(), bizArg);
+            const rawBiz = fs4.readFileSync(resolvedBiz, "utf8");
             const loaded = resolvedBiz.endsWith(".json") ? loadJsonReportOrNull(resolvedBiz) : null;
             if (loaded) {
               domainReports.push(loaded);
             } else {
               domainReports.push(
                 await runBusinessAudit({
-                  ...parseBusinessOfferContent(rawBiz, path2.basename(resolvedBiz)),
-                  allowLocalScans
+                  ...parseBusinessOfferContent(rawBiz, path4.basename(resolvedBiz)),
+                  allowLocalScans,
+                  authHeaders
                 })
               );
             }
           }
         }
         if (autoArg) {
-          const resolvedAuto = path2.resolve(process.cwd(), autoArg);
-          const loaded = loadJsonReportOrNull(resolvedAuto);
-          if (loaded) {
-            domainReports.push(loaded);
-          } else {
-            const workflow = JSON.parse(fs2.readFileSync(resolvedAuto, "utf8"));
+          if (/^https?:\/\//i.test(autoArg)) {
             domainReports.push(
-              await runAutomationAudit({
-                targetLabel: workflow.name || path2.basename(resolvedAuto),
-                workflow,
-                executeDrills,
-                allowLocalScans
+              await auditMcpEndpoint(autoArg, {
+                targetLabel: autoArg,
+                allowLocalScans,
+                bearerToken: mcpToken,
+                authHeaders
               })
             );
+          } else {
+            const resolvedAuto = path4.resolve(process.cwd(), autoArg);
+            if (fs4.statSync(resolvedAuto).isDirectory()) {
+              domainReports.push(
+                await auditAgentCodebase(resolvedAuto, { allowLocalScans, mcpToken })
+              );
+            } else {
+              const loaded = loadJsonReportOrNull(resolvedAuto);
+              if (loaded) {
+                domainReports.push(loaded);
+              } else {
+                const workflow = JSON.parse(fs4.readFileSync(resolvedAuto, "utf8"));
+                domainReports.push(
+                  await runAutomationAudit({
+                    targetLabel: workflow.name || path4.basename(resolvedAuto),
+                    workflow,
+                    executeDrills,
+                    allowLocalScans
+                  })
+                );
+              }
+            }
           }
         }
         const report = composeCompleteLaunchAudit({
@@ -4947,7 +8434,24 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
           notApplicableDomains: notApplicable
         });
         if (saveEnabled) {
-          saveLocalAudit(process.cwd(), { command: "audit-launch", target, report });
+          saveLocalAudit(process.cwd(), {
+            command: "audit-launch",
+            target,
+            meta: {
+              devArg,
+              webArg,
+              bizArg,
+              autoArg,
+              notApplicable,
+              maxPages: maxPages2,
+              probeMedia,
+              executeDrills,
+              allowLocalScans,
+              liveMode,
+              startCmd
+            },
+            report
+          });
         }
         outputAuditReport(report, target, format);
         return exitCodeForVerdict(report.verdict, { findings: report.findings });
@@ -4965,7 +8469,9 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
     try {
       const auditOut = await runDualModeAudit(target, {
         allowLocalScans,
-        maxPages
+        maxPages,
+        authHeaders,
+        probeMedia
       });
       const completedAt = (/* @__PURE__ */ new Date()).toISOString();
       const id = `audit_web_${crypto5.randomBytes(5).toString("hex")}`;
@@ -4984,6 +8490,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
         saveLocalAudit(process.cwd(), {
           command: "audit-website",
           target,
+          meta: { maxPages, probeMedia, allowLocalScans },
           report
         });
       }
@@ -5000,13 +8507,13 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
       console.error("Usage: shipcheck ingest <path-to-sarif.json>");
       return 2;
     }
-    const resolved = path2.resolve(process.cwd(), sarifFile);
-    if (!fs2.existsSync(resolved)) {
+    const resolved = path4.resolve(process.cwd(), sarifFile);
+    if (!fs4.existsSync(resolved)) {
       console.error(`SARIF file not found: ${resolved}`);
       return 2;
     }
     const startedAt = (/* @__PURE__ */ new Date()).toISOString();
-    const parsed = parseSarifToAuditData(JSON.parse(fs2.readFileSync(resolved, "utf8")), {
+    const parsed = parseSarifToAuditData(JSON.parse(fs4.readFileSync(resolved, "utf8")), {
       domain: "development",
       capturedAt: startedAt
     });
@@ -5043,7 +8550,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
         report
       });
     }
-    outputAuditReport(report, path2.basename(resolved), format);
+    outputAuditReport(report, path4.basename(resolved), format);
     return exitCodeForVerdict(report.verdict, { findings: report.findings });
   }
   if (subcommand === "gate") {
@@ -5093,20 +8600,64 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
       console.error("No prior audit found to recheck.");
       return 4;
     }
+    const extraFlags = argv.filter((a) => a.startsWith("-"));
     if (stored.command === "scan" && stored.targetDir) {
-      const staticResult = scanCodebaseDirectory(stored.targetDir);
-      const { report, legacy } = buildDevelopmentAuditReport(stored.targetDir, staticResult, {
-        ingestFiles,
-        runNative
-      });
-      if (saveEnabled) {
-        saveLocalAudit(stored.targetDir, { ...stored, report });
-      }
-      outputAuditReport(report, path2.basename(stored.targetDir), format, legacy, stored.targetDir);
-      return exitCodeForVerdict(report.verdict, { findings: report.findings });
+      const recheckArgv = ["scan", stored.targetDir];
+      if (stored.meta?.liveMode) recheckArgv.push("--live");
+      if (stored.meta?.startCmd) recheckArgv.push("--start", stored.meta.startCmd);
+      if (stored.meta?.liveUrl) recheckArgv.push("--url", stored.meta.liveUrl);
+      if (stored.meta?.maxPages) recheckArgv.push("--max-pages", String(stored.meta.maxPages));
+      if (stored.meta?.probeMedia === false) recheckArgv.push("--no-media");
+      if (stored.meta?.allowLocalScans) recheckArgv.push("--allow-local");
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
     }
     if (stored.command === "audit-website") {
-      return runCli(["audit", "website", stored.target, ...argv.slice(1)]);
+      const recheckArgv = ["audit", "website", stored.target];
+      if (stored.meta?.maxPages) recheckArgv.push("--max-pages", String(stored.meta.maxPages));
+      if (stored.meta?.allowLocalScans) recheckArgv.push("--allow-local");
+      if (stored.meta?.probeMedia === false) recheckArgv.push("--no-media");
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
+    }
+    if (stored.command === "audit-business") {
+      const recheckArgv = ["audit", "business", stored.target];
+      if (stored.meta?.segment) recheckArgv.push("--segment", stored.meta.segment);
+      if (stored.meta?.stage) recheckArgv.push("--stage", stored.meta.stage);
+      if (stored.meta?.ideaQuery) recheckArgv.push("--idea", stored.meta.ideaQuery);
+      if (stored.meta?.lookbackDays) recheckArgv.push("--days", String(stored.meta.lookbackDays));
+      if (stored.meta?.allowLocalScans) recheckArgv.push("--allow-local");
+      for (const comp of stored.meta?.competitorUrls ?? []) {
+        recheckArgv.push("--competitor", comp);
+      }
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
+    }
+    if (stored.command === "audit-automation") {
+      const recheckArgv = ["audit", "automation", stored.target];
+      if (stored.meta?.executeDrills) recheckArgv.push("--execute-drills");
+      if (stored.meta?.allowLocalScans) recheckArgv.push("--allow-local");
+      if (stored.meta?.mcpToken) recheckArgv.push("--mcp-token", stored.meta.mcpToken);
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
+    }
+    if (stored.command === "audit-launch") {
+      const recheckArgv = ["audit", "launch", stored.target];
+      if (stored.meta?.devArg) recheckArgv.push("--dev", stored.meta.devArg);
+      if (stored.meta?.webArg) recheckArgv.push("--web", stored.meta.webArg);
+      if (stored.meta?.bizArg) recheckArgv.push("--biz", stored.meta.bizArg);
+      if (stored.meta?.autoArg) recheckArgv.push("--auto", stored.meta.autoArg);
+      if (stored.meta?.notApplicable?.length) {
+        recheckArgv.push("--not-applicable", stored.meta.notApplicable.join(","));
+      }
+      if (stored.meta?.liveMode) recheckArgv.push("--live");
+      if (stored.meta?.startCmd) recheckArgv.push("--start", stored.meta.startCmd);
+      if (stored.meta?.maxPages) recheckArgv.push("--max-pages", String(stored.meta.maxPages));
+      if (stored.meta?.probeMedia === false) recheckArgv.push("--no-media");
+      if (stored.meta?.executeDrills) recheckArgv.push("--execute-drills");
+      if (stored.meta?.allowLocalScans) recheckArgv.push("--allow-local");
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
     }
     console.error(`Cannot automatically recheck "${stored.command}" audit without source tool re-run.`);
     return 2;
@@ -5116,12 +8667,12 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
 }
 var resolvedArgv1 = process.argv[1] ? (() => {
   try {
-    return fs2.realpathSync(process.argv[1]);
+    return fs4.realpathSync(process.argv[1]);
   } catch {
-    return path2.resolve(process.argv[1]);
+    return path4.resolve(process.argv[1]);
   }
 })() : "";
-var isMain = process.env.VITEST !== "true" && (resolvedArgv1.endsWith("shipcheck-code.ts") || resolvedArgv1.endsWith("shipcheck.mjs") || path2.basename(resolvedArgv1) === "shipcheck");
+var isMain = process.env.VITEST !== "true" && (resolvedArgv1.endsWith("shipcheck-code.ts") || resolvedArgv1.endsWith("shipcheck.mjs") || path4.basename(resolvedArgv1) === "shipcheck");
 if (isMain) {
   runCli(process.argv.slice(2)).then((code) => {
     process.exit(code);
@@ -5132,5 +8683,6 @@ if (isMain) {
 }
 export {
   computeTargetFingerprint,
-  scanCodebaseDirectory
+  scanCodebaseDirectory,
+  withBootedLocalApp
 };

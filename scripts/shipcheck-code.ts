@@ -1,6 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import {
   AUDIT_SCHEMA_VERSION,
@@ -18,6 +19,8 @@ import {
 } from '../shared/auditCore.ts';
 import { buildWebsiteAuditReport } from '../backend/src/scanner/auditReportBridge.ts';
 import {
+  auditAgentCodebase,
+  auditMcpEndpoint,
   runAutomationAudit,
   type AutomationWorkflowSpec,
 } from '../backend/src/scanner/automationEngine.ts';
@@ -158,7 +161,74 @@ function detectRepoStack(rootDir: string, relFiles: string[]): string[] {
   if (relFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.ts'))) {
     stack.add('TypeScript');
   }
+  if (fs.existsSync(path.join(rootDir, 'pyproject.toml')) || fs.existsSync(path.join(rootDir, 'requirements.txt'))) {
+    stack.add('Python');
+  }
+  if (fs.existsSync(path.join(rootDir, 'go.mod'))) {
+    stack.add('Go');
+  }
+  if (fs.existsSync(path.join(rootDir, 'Cargo.toml'))) {
+    stack.add('Rust');
+  }
   return Array.from(stack).slice(0, 8);
+}
+
+const IGNORED_ENV_KEYS = new Set([
+  'NODE_ENV',
+  'VITEST',
+  'PORT',
+  'HOME',
+  'PATH',
+  'PWD',
+  'CI',
+  'VERCEL',
+  'TZ',
+  'TERM',
+  'HOSTNAME',
+  'SHELL',
+  'TMPDIR',
+  'USER',
+  'npm_package_version',
+  'FORCE_HTTP_FALLBACK',
+  'TEST_AUTH_BYPASS',
+  'PLAYWRIGHT_BROWSERS_PATH',
+  'PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH',
+  'MCP_URL',
+  'DEV',
+  'PROD',
+  'MODE',
+  'SSR',
+  'BASE_URL',
+  'DISABLE_HMR',
+]);
+
+function commandExists(cmd: string): boolean {
+  try {
+    execFileSync('which', [cmd], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function collectBundleFiles(dir: string, out: string[] = []): string[] {
+  if (!fs.existsSync(dir) || out.length >= 40) return out;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (out.length >= 40) break;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectBundleFiles(full, out);
+    } else if (entry.isFile() && /\.(?:js|mjs|html)$/i.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
 }
 
 export function computeTargetFingerprint(rootDir: string): string {
@@ -212,6 +282,7 @@ export function scanCodebaseDirectory(rootDir: string): {
 
   const findings: StaticFinding[] = [];
   const passedChecks: string[] = [];
+  const referencedEnvVars = new Map<string, { file: string; line: number }>();
 
   let hasReactRoot = false;
   let hasErrorBoundary = false;
@@ -486,6 +557,222 @@ export function scanCodebaseDirectory(rootDir: string): {
           }
         }
       }
+
+      // Collect referenced env variables for .env.example parity check
+      const envRefRegex = /\b(?:process\.env|import\.meta\.env)\.([A-Z][A-Z0-9_]*)\b/g;
+      let envMatch: RegExpExecArray | null;
+      while ((envMatch = envRefRegex.exec(content)) !== null) {
+        const key = envMatch[1];
+        if (!IGNORED_ENV_KEYS.has(key) && !referencedEnvVars.has(key)) {
+          referencedEnvVars.set(key, { file: relPath, line: findLineNumber(content, envMatch.index) });
+        }
+      }
+
+      // Hardcoded localhost API URLs in client UI code
+      if (/^(?:src|app|pages|components)\//.test(relPath)) {
+        const localUrlRegex = /\b(?:fetch|axios(?:\.\w+)?)\s*\(\s*['"`](https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?[^'"`]*)['"`]/g;
+        const localMatch = localUrlRegex.exec(content);
+        if (localMatch) {
+          const lineNum = findLineNumber(content, localMatch.index);
+          if (!lines[lineNum - 1]?.includes('shipcheck-ignore')) {
+            findings.push({
+              category: IssueCategory.NETWORK,
+              severity: IssueSeverity.WARNING,
+              title: 'Hardcoded localhost API URL in client code',
+              description: `${relPath}:${lineNum} calls "${localMatch[1]}" directly, which breaks in deployed environments.`,
+              remediation: 'Use relative API routes (/api/...) or an environment-driven base URL (VITE_API_URL).',
+              pageUrl: `${relPath}:${lineNum}`,
+              file: relPath,
+              line: lineNum,
+              evidence: {
+                ruleId: 'code/client-localhost-url',
+                confidence: 'high',
+              },
+            });
+          }
+        }
+      }
+
+      // Unprotected mutating Express routes touching sensitive resources
+      const expressMutatingRegex = /\brouter\.(post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]\s*,([\s\S]{0,320}?)\{/g;
+      let routeMatch: RegExpExecArray | null;
+      while ((routeMatch = expressMutatingRegex.exec(content)) !== null) {
+        const method = routeMatch[1].toUpperCase();
+        const routePath = routeMatch[2];
+        const middlewareHeader = routeMatch[3] || '';
+        const lineNum = findLineNumber(content, routeMatch.index);
+        if (lines[lineNum - 1]?.includes('shipcheck-ignore')) continue;
+
+        const isSensitiveRoute =
+          /\/(?:admin|billing|checkout|portal|projects|users|account|delete|rotate-token)\b/i.test(routePath) &&
+          !/webhook/i.test(routePath);
+        if (!isSensitiveRoute) continue;
+
+        const bodySnippet = content.slice(routeMatch.index, routeMatch.index + 600);
+        const hasGuard =
+          /\b(?:requireAuth|optionalAuth|authenticate|verifyToken|verifyAuth|isAdmin|protect|withAuth|verifyMcpBearerToken)\b/.test(
+            `${middlewareHeader}\n${bodySnippet}`
+          ) || /req\.headers\.authorization/i.test(bodySnippet);
+
+        if (!hasGuard) {
+          findings.push({
+            category: IssueCategory.SECURITY,
+            severity: IssueSeverity.WARNING,
+            title: `Mutating route ${method} ${routePath} appears to lack auth middleware`,
+            description: `${relPath}:${lineNum} defines ${method} ${routePath} without recognizable auth middleware or Authorization verification.`,
+            remediation: 'Attach authentication and ownership/role verification middleware before processing mutations.',
+            pageUrl: `${relPath}:${lineNum}`,
+            file: relPath,
+            line: lineNum,
+            evidence: {
+              ruleId: 'code/unprotected-mutating-route',
+              confidence: 'medium',
+            },
+          });
+          break;
+        }
+      }
+
+      // Next.js App Router sensitive mutating handlers without auth check
+      if (/(?:^|\/)app\/api\/.*\/route\.[tj]sx?$/.test(relPath)) {
+        const nextMutating = /\bexport\s+async\s+function\s+(POST|PUT|PATCH|DELETE)\b/.exec(content);
+        const isSensitiveNext = /\/api\/(?:admin|billing|checkout|portal|projects|users|account|delete)\b/i.test(
+          relPath
+        );
+        if (nextMutating && isSensitiveNext) {
+          const hasNextGuard =
+            /\b(?:getServerSession|currentUser|requireAuth|verifyIdToken|getToken|stripe-signature|constructEvent)\b/.test(
+              content
+            ) ||
+            /\bauth\s*\(/.test(content) ||
+            /headers\(\)\.get\(['"]authorization/i.test(content);
+          if (!hasNextGuard) {
+            const lineNum = findLineNumber(content, nextMutating.index);
+            if (!lines[lineNum - 1]?.includes('shipcheck-ignore')) {
+              findings.push({
+                category: IssueCategory.SECURITY,
+                severity: IssueSeverity.WARNING,
+                title: `Next.js API handler ${nextMutating[1]} ${relPath} lacks auth verification`,
+                description: `${relPath}:${lineNum} exports a mutating ${nextMutating[1]} handler on a sensitive route without session/token verification.`,
+                remediation: 'Validate user session or bearer token at the top of the route handler before mutating data.',
+                pageUrl: `${relPath}:${lineNum}`,
+                file: relPath,
+                line: lineNum,
+                evidence: {
+                  ruleId: 'code/unprotected-mutating-route',
+                  confidence: 'medium',
+                },
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // .env.example parity & .gitignore safety check
+  const envExamplePath = path.join(rootDir, '.env.example');
+  const gitignorePath = path.join(rootDir, '.gitignore');
+  if (fs.existsSync(envExamplePath)) {
+    const rawExample = fs.readFileSync(envExamplePath, 'utf8');
+    const exampleKeys = new Set<string>();
+    for (const m of rawExample.matchAll(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/gm)) {
+      if (m[1]) exampleKeys.add(m[1]);
+    }
+    const missingFromExample = Array.from(referencedEnvVars.entries()).filter(
+      ([k]) => !exampleKeys.has(k)
+    );
+    if (missingFromExample.length > 0) {
+      const [firstKey, firstLoc] = missingFromExample[0];
+      const keyList = missingFromExample.map(([k]) => k).slice(0, 6).join(', ');
+      findings.push({
+        category: IssueCategory.NETWORK,
+        severity: IssueSeverity.WARNING,
+        title: `Undocumented environment variable(s) missing from .env.example (${missingFromExample.length})`,
+        description: `Code references ${keyList}${missingFromExample.length > 6 ? ', ...' : ''} (first seen in ${firstLoc.file}:${firstLoc.line}), which ${missingFromExample.length === 1 ? 'is' : 'are'} missing from .env.example.`,
+        remediation: `Add ${firstKey}= (without secret values) to .env.example so deploys and teammates know required config.`,
+        pageUrl: '.env.example:1',
+        file: '.env.example',
+        line: 1,
+        evidence: {
+          ruleId: 'code/env-var-missing-in-example',
+          confidence: 'high',
+          missingKeys: missingFromExample.map(([k]) => k),
+        },
+      });
+    } else if (referencedEnvVars.size > 0) {
+      passedChecks.push('Environment variables match .env.example');
+    }
+  }
+
+  if (
+    fs.existsSync(gitignorePath) &&
+    (fs.existsSync(envExamplePath) || fs.existsSync(path.join(rootDir, '.env')))
+  ) {
+    const gitignoreRaw = fs.readFileSync(gitignorePath, 'utf8');
+    if (!/^\s*\.env(?:\*|\.|\/|$)/m.test(gitignoreRaw)) {
+      findings.push({
+        category: IssueCategory.SECURITY,
+        severity: IssueSeverity.WARNING,
+        title: '.gitignore does not explicitly ignore .env files',
+        description: 'Repository defines .env configuration without a .env / .env* entry in .gitignore.',
+        remediation: 'Add `.env` and `.env.*` (with `!.env.example`) to .gitignore.',
+        pageUrl: '.gitignore:1',
+        file: '.gitignore',
+        line: 1,
+        evidence: {
+          ruleId: 'code/env-not-gitignored',
+          confidence: 'high',
+        },
+      });
+    }
+  }
+
+  // Scan built client dist/ bundle if present for leaked secret prefixes
+  const distDir = path.join(rootDir, 'dist');
+  if (fs.existsSync(distDir)) {
+    const bundleFiles = collectBundleFiles(distDir);
+    const bundleSecretRegexes: Array<{ label: string; regex: RegExp }> = [
+      { label: 'Stripe secret key', regex: /['"`]sk_live_[A-Za-z0-9]{16,}['"`]/ },
+      { label: 'Stripe webhook secret', regex: /['"`]whsec_[A-Za-z0-9]{20,}['"`]/ },
+      { label: 'AWS access key ID', regex: /['"`]AKIA[0-9A-Z]{16}['"`]/ },
+      { label: 'GitHub token', regex: /['"`]ghp_[A-Za-z0-9]{20,}['"`]/ },
+      { label: 'PEM private key block', regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+      { label: 'Supabase service role key', regex: /\bSUPABASE_SERVICE_ROLE_KEY\b/ },
+    ];
+    let bundleLeakDetected = false;
+    for (const bundleFile of bundleFiles) {
+      const stat = fs.statSync(bundleFile);
+      if (stat.size > 2 * 1024 * 1024) continue;
+      const bundleContent = fs.readFileSync(bundleFile, 'utf8');
+      for (const pat of bundleSecretRegexes) {
+        const match = pat.regex.exec(bundleContent);
+        if (match) {
+          bundleLeakDetected = true;
+          const relBundle = path.relative(rootDir, bundleFile).replace(/\\/g, '/');
+          findings.push({
+            category: IssueCategory.SECURITY,
+            severity: IssueSeverity.CRITICAL,
+            title: `Leaked ${pat.label} in built client bundle (${relBundle})`,
+            description: `Built output ${relBundle} contains ${pat.label} (${maskValue(match[0])}), exposing it publicly to every browser visitor.`,
+            remediation: 'Remove server secrets from client-bundled code/VITE_ env vars, rotate the key, and rebuild dist/.',
+            pageUrl: `${relBundle}:1`,
+            file: relBundle,
+            line: 1,
+            evidence: {
+              ruleId: 'code/bundle-secret-leak',
+              confidence: 'high',
+              isBlocker: true,
+              maskedPreview: maskValue(match[0]),
+            },
+          });
+          break;
+        }
+      }
+      if (bundleLeakDetected) break;
+    }
+    if (!bundleLeakDetected && bundleFiles.length > 0) {
+      passedChecks.push('Built client bundle free of leaked secret prefixes');
     }
   }
 
@@ -770,10 +1057,30 @@ function buildDevelopmentAuditReport(
     const pkgScripts = fs.existsSync(pkgPath)
       ? (JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> }).scripts || {}
       : {};
+    const hasPython =
+      fs.existsSync(path.join(rootDir, 'pyproject.toml')) ||
+      fs.existsSync(path.join(rootDir, 'requirements.txt'));
+    const hasGo = fs.existsSync(path.join(rootDir, 'go.mod'));
+    const hasRust = fs.existsSync(path.join(rootDir, 'Cargo.toml'));
 
+    let typecheckCmd: { bin: string; args: string[]; label: string; locator: string } | null = null;
     if (pkgScripts.lint) {
+      typecheckCmd = { bin: 'npm', args: ['run', 'lint'], label: 'npm run lint', locator: 'package.json#scripts.lint' };
+    } else if (pkgScripts.typecheck) {
+      typecheckCmd = { bin: 'npm', args: ['run', 'typecheck'], label: 'npm run typecheck', locator: 'package.json#scripts.typecheck' };
+    } else if (fs.existsSync(path.join(rootDir, 'tsconfig.json'))) {
+      typecheckCmd = { bin: 'npx', args: ['tsc', '--noEmit'], label: 'npx tsc --noEmit', locator: 'tsconfig.json' };
+    } else if (hasGo && commandExists('go')) {
+      typecheckCmd = { bin: 'go', args: ['vet', './...'], label: 'go vet ./...', locator: 'go.mod' };
+    } else if (hasRust && commandExists('cargo')) {
+      typecheckCmd = { bin: 'cargo', args: ['check'], label: 'cargo check', locator: 'Cargo.toml' };
+    } else if (hasPython && commandExists('ruff')) {
+      typecheckCmd = { bin: 'ruff', args: ['check', '.'], label: 'ruff check .', locator: 'pyproject.toml' };
+    }
+
+    if (typecheckCmd) {
       try {
-        execFileSync('npm', ['run', 'lint'], {
+        execFileSync(typecheckCmd.bin, typecheckCmd.args, {
           cwd: rootDir,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -781,15 +1088,15 @@ function buildDevelopmentAuditReport(
         evidence.push({
           id: 'ev_native_typecheck',
           kind: 'tool',
-          source: 'npm run lint',
+          source: typecheckCmd.label,
           capturedAt: new Date().toISOString(),
-          locator: 'package.json#scripts.lint',
-          excerpt: 'TypeScript check exited with code 0.',
+          locator: typecheckCmd.locator,
+          excerpt: `${typecheckCmd.label} exited with code 0.`,
           confidence: 'high',
         });
         checks.push({
           id: 'dev/typecheck',
-          title: 'Project TypeScript check',
+          title: 'Project TypeScript / static check',
           domain: 'development',
           required: true,
           status: 'passed',
@@ -800,9 +1107,9 @@ function buildDevelopmentAuditReport(
         evidence.push({
           id: 'ev_native_typecheck_err',
           kind: 'tool',
-          source: 'npm run lint',
+          source: typecheckCmd.label,
           capturedAt: new Date().toISOString(),
-          locator: 'package.json#scripts.lint',
+          locator: typecheckCmd.locator,
           excerpt: errOut,
           confidence: 'high',
         });
@@ -810,18 +1117,18 @@ function buildDevelopmentAuditReport(
           id: 'f_dev_typecheck',
           ruleId: 'dev/typecheck-failed',
           domain: 'development',
-          title: 'Project typecheck failed',
+          title: `Project check failed (${typecheckCmd.label})`,
           description: errOut,
           severity: 'critical',
           confidence: 'high',
           blocker: true,
           evidenceIds: ['ev_native_typecheck_err'],
-          remediation: 'Resolve TypeScript errors reported by npm run lint.',
-          verificationCriteria: ['npm run lint exits with code 0.'],
+          remediation: `Resolve errors reported by ${typecheckCmd.label}.`,
+          verificationCriteria: [`${typecheckCmd.label} exits with code 0.`],
         });
         checks.push({
           id: 'dev/typecheck',
-          title: 'Project TypeScript check',
+          title: 'Project TypeScript / static check',
           domain: 'development',
           required: true,
           status: 'failed',
@@ -831,7 +1138,7 @@ function buildDevelopmentAuditReport(
     } else {
       checks.push({
         id: 'dev/typecheck',
-        title: 'Project TypeScript check',
+        title: 'Project TypeScript / static check',
         domain: 'development',
         required: false,
         status: 'not_applicable',
@@ -839,9 +1146,23 @@ function buildDevelopmentAuditReport(
       });
     }
 
+    let testCmd: { bin: string; args: string[]; label: string; locator: string } | null = null;
     if (pkgScripts.test) {
+      testCmd = { bin: 'npm', args: ['test'], label: 'npm test', locator: 'package.json#scripts.test' };
+    } else if (hasGo && commandExists('go')) {
+      testCmd = { bin: 'go', args: ['test', './...'], label: 'go test ./...', locator: 'go.mod' };
+    } else if (hasRust && commandExists('cargo')) {
+      testCmd = { bin: 'cargo', args: ['test'], label: 'cargo test', locator: 'Cargo.toml' };
+    } else if (
+      (hasPython || fs.existsSync(path.join(rootDir, 'pytest.ini'))) &&
+      commandExists('pytest')
+    ) {
+      testCmd = { bin: 'pytest', args: ['-q'], label: 'pytest -q', locator: 'pytest' };
+    }
+
+    if (testCmd) {
       try {
-        execFileSync('npm', ['test'], {
+        execFileSync(testCmd.bin, testCmd.args, {
           cwd: rootDir,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -849,10 +1170,10 @@ function buildDevelopmentAuditReport(
         evidence.push({
           id: 'ev_native_test',
           kind: 'tool',
-          source: 'npm test',
+          source: testCmd.label,
           capturedAt: new Date().toISOString(),
-          locator: 'package.json#scripts.test',
-          excerpt: 'Test suite passed with exit code 0.',
+          locator: testCmd.locator,
+          excerpt: `${testCmd.label} passed with exit code 0.`,
           confidence: 'high',
         });
         checks.push({
@@ -868,9 +1189,9 @@ function buildDevelopmentAuditReport(
         evidence.push({
           id: 'ev_native_test_err',
           kind: 'tool',
-          source: 'npm test',
+          source: testCmd.label,
           capturedAt: new Date().toISOString(),
-          locator: 'package.json#scripts.test',
+          locator: testCmd.locator,
           excerpt: errOut,
           confidence: 'high',
         });
@@ -878,14 +1199,14 @@ function buildDevelopmentAuditReport(
           id: 'f_dev_test',
           ruleId: 'dev/tests-failed',
           domain: 'development',
-          title: 'Automated test suite failed',
+          title: `Automated test suite failed (${testCmd.label})`,
           description: errOut,
           severity: 'critical',
           confidence: 'high',
           blocker: true,
           evidenceIds: ['ev_native_test_err'],
-          remediation: 'Fix failing tests and re-run npm test.',
-          verificationCriteria: ['npm test exits with code 0.'],
+          remediation: `Fix failing tests and re-run ${testCmd.label}.`,
+          verificationCriteria: [`${testCmd.label} exits with code 0.`],
         });
         checks.push({
           id: 'dev/test-suite',
@@ -904,7 +1225,7 @@ function buildDevelopmentAuditReport(
         required: true,
         status: 'unassessed',
         evidenceIds: [],
-        reason: 'No test script found in package.json.',
+        reason: 'No supported test runner or script found (npm test / pytest / go test / cargo test).',
       });
     }
   } else {
@@ -914,7 +1235,7 @@ function buildDevelopmentAuditReport(
     checks.push(
       {
         id: 'dev/typecheck',
-        title: 'Project TypeScript check',
+        title: 'Project TypeScript / static check',
         domain: 'development',
         required: true,
         status: 'unassessed',
@@ -969,9 +1290,15 @@ interface StoredAuditEnvelope {
   meta?: {
     segment?: BusinessSegment;
     stage?: BusinessStage;
+    ideaQuery?: string;
+    lookbackDays?: number;
     competitorUrls?: string[];
     executeDrills?: boolean;
     allowLocalScans?: boolean;
+    liveMode?: boolean;
+    startCmd?: string;
+    liveUrl?: string;
+    mcpToken?: string;
     maxPages?: number;
     probeMedia?: boolean;
     devArg?: string;
@@ -981,6 +1308,159 @@ interface StoredAuditEnvelope {
     notApplicable?: string[];
   };
   report: AuditReport;
+}
+
+async function findFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForHttpReady(baseUrl: string, child: ChildProcess, getLogs: () => string, timeoutMs = 25000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  const probeUrls = [`${baseUrl}/api/health`, `${baseUrl}/`];
+  let exitInfo: string | null = null;
+  child.once('exit', (code, signal) => {
+    exitInfo = `code=${code ?? 'null'} signal=${signal ?? 'none'}`;
+  });
+
+  while (Date.now() < deadline) {
+    if (exitInfo) {
+      throw new Error(`Local app exited before becoming ready (${exitInfo}). Output:\n${getLogs()}`);
+    }
+    for (const url of probeUrls) {
+      try {
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 1500);
+        const res = await fetch(url, { method: 'GET', signal: controller.signal });
+        clearTimeout(t);
+        if (res.status < 500) {
+          return;
+        }
+      } catch {
+        // Not listening yet
+      }
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  throw new Error(`Timed out waiting for local app at ${baseUrl}. Recent output:\n${getLogs()}`);
+}
+
+export async function withBootedLocalApp<T>(
+  rootDir: string,
+  customStartCmd: string | undefined,
+  fn: (liveUrl: string) => Promise<T>
+): Promise<T> {
+  const port = await findFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let bin = 'sh';
+  let args: string[] = [];
+  if (customStartCmd && customStartCmd.trim()) {
+    bin = 'sh';
+    args = ['-c', customStartCmd.trim()];
+  } else {
+    const pkgPath = path.join(rootDir, 'package.json');
+    if (!fs.existsSync(pkgPath)) {
+      throw new Error('Cannot auto-detect start command without package.json; pass --start "<cmd>".');
+    }
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> };
+    const scripts = pkg.scripts ?? {};
+    const hasBuiltDist = fs.existsSync(path.join(rootDir, 'dist', 'index.html'));
+    if (hasBuiltDist && scripts.start) {
+      bin = 'npm';
+      args = ['start'];
+    } else if (scripts.dev) {
+      bin = 'npm';
+      const devScript = scripts.dev.trim();
+      if (/^vite(?:\s|$)/i.test(devScript)) {
+        args = ['run', 'dev', '--', '--port', String(port), '--host', '127.0.0.1'];
+      } else if (/^next\s+dev(?:\s|$)/i.test(devScript)) {
+        args = ['run', 'dev', '--', '-p', String(port), '-H', '127.0.0.1'];
+      } else {
+        args = ['run', 'dev'];
+      }
+    } else if (scripts.start) {
+      bin = 'npm';
+      args = ['start'];
+    } else {
+      throw new Error('No "dev" or "start" script found in package.json; pass --start "<cmd>".');
+    }
+  }
+
+  const logLines: string[] = [];
+  const appendLog = (chunk: Buffer | string) => {
+    const parts = chunk.toString('utf8').split('\n').filter(Boolean);
+    for (const line of parts) {
+      logLines.push(line);
+      if (logLines.length > 25) logLines.shift();
+    }
+  };
+
+  const child = spawn(bin, args, {
+    cwd: rootDir,
+    detached: true,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      ALLOW_LOCAL_SCANS: 'true',
+      DISABLE_HMR: 'true',
+      ENABLE_DEMO_FIXTURE: process.env.ENABLE_DEMO_FIXTURE ?? 'true',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout?.on('data', appendLog);
+  child.stderr?.on('data', appendLog);
+
+  try {
+    await waitForHttpReady(baseUrl, child, () => logLines.join('\n'));
+    return await fn(baseUrl);
+  } finally {
+    if (child.pid) {
+      try {
+        process.kill(-child.pid, 'SIGTERM');
+      } catch {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // already exited
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
+
+function mergeDevAndWebsiteReports(devReport: AuditReport, webReport: AuditReport): AuditReport {
+  const checks = [...devReport.checks, ...webReport.checks];
+  const findings = consolidateFindings([...devReport.findings, ...webReport.findings]);
+  return {
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    id: `audit_live_${crypto.randomBytes(5).toString('hex')}`,
+    targetFingerprint: `${devReport.targetFingerprint}|${webReport.targetFingerprint}`,
+    domains: ['development', 'website'],
+    policyVersion: DEFAULT_POLICY_VERSION,
+    verdict: evaluateAuditVerdict(checks, findings),
+    checks,
+    findings,
+    evidence: [...devReport.evidence, ...webReport.evidence],
+    limitations: Array.from(new Set([...devReport.limitations, ...webReport.limitations])),
+    assumptions: Array.from(new Set([...devReport.assumptions, ...webReport.assumptions])),
+    startedAt: devReport.startedAt,
+    completedAt: new Date().toISOString(),
+  };
 }
 
 function saveLocalAudit(rootDir: string, envelope: StoredAuditEnvelope): void {
@@ -1223,6 +1703,9 @@ function extractPositionalArgs(argv: string[]): string[] {
     '--biz',
     '--auto',
     '--not-applicable',
+    '--start',
+    '--url',
+    '--mcp-token',
   ]);
   const positionals: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -1241,19 +1724,20 @@ function printHelp(): void {
   console.log(`ShipCheck CLI — Evidence-First Verification Gate (Schema v${AUDIT_SCHEMA_VERSION})
 
 Quick Start:
-  npx .                         Static repo audit (safe; never runs repo scripts)
-  npx . --with-native           Full repo audit + lint/test suite
+  npx @brusnyak/shipcheck .     Static repo audit (safe; never runs repo scripts)
+  npx . --with-native           Full repo audit + native typecheck/test suite
+  npx . --live                  Static repo audit + boot app & run live Playwright audit
   npx . https://your-app.com    Live website, video/audio & Web Vitals runtime audit
+  npx . audit business --idea "ai invoice reminder" --days 30
   npx . eval                    Run 16-case ground-truth verification eval suite
-  shipcheck .                   Run anywhere after "npm link"
 
 Commands:
-  shipcheck scan [dir] [--with-native] [--ingest <sarif>] [--format terminal|json|markdown|sarif]
+  shipcheck scan [dir] [--with-native] [--live] [--start "<cmd>"] [--url <url>] [--ingest <sarif>] [--format terminal|json|markdown|sarif]
   shipcheck verify --against <git-ref> [--with-native] [--format terminal|json|markdown]
   shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--format terminal|json|markdown|sarif]
-  shipcheck audit business <offer.md|offer.json|url> [--competitor <url>] [--segment smb|mid_market|enterprise] [--stage launched|prelaunch] [--allow-local]
-  shipcheck audit automation <workflow.json> [--execute-drills] [--allow-local]
-  shipcheck audit launch <target> [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
+  shipcheck audit business [<offer.md|offer.json|url>] [--idea "<query>"] [--days <n>] [--competitor <url>] [--segment smb|mid_market|enterprise] [--stage launched|prelaunch|idea] [--allow-local]
+  shipcheck audit automation <workflow.json|mcp-url|dir> [--execute-drills] [--mcp-token <token>] [--allow-local]
+  shipcheck audit launch <target> [--live] [--start "<cmd>"] [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
   shipcheck eval [--format terminal|json]
   shipcheck ingest <sarif-file> [--format terminal|json|markdown]
   shipcheck gate [--policy release|standard|strict] [audit-id]
@@ -1298,6 +1782,10 @@ async function runCli(argv: string[]): Promise<number> {
 
   const failOn = (extractFlagValue(argv, '--fail-on') || 'none') as FailThreshold;
   const runNative = argv.includes('--with-native');
+  const liveMode = argv.includes('--live') || Boolean(extractFlagValue(argv, '--start'));
+  const startCmd = extractFlagValue(argv, '--start');
+  const targetUrlFlag = extractFlagValue(argv, '--url');
+  const mcpToken = extractFlagValue(argv, '--mcp-token') || process.env.SHIPCHECK_MCP_TOKEN;
   const executeDrills = argv.includes('--execute-drills');
   const allowLocalScans = argv.includes('--allow-local') || process.env.ALLOW_LOCAL_SCANS === 'true';
   const probeMedia = !argv.includes('--no-media');
@@ -1369,17 +1857,62 @@ async function runCli(argv: string[]): Promise<number> {
     }
 
     const staticResult = scanCodebaseDirectory(targetDir);
-    const { report, legacy } = buildDevelopmentAuditReport(targetDir, staticResult, {
+    const { report: devReport, legacy } = buildDevelopmentAuditReport(targetDir, staticResult, {
       ingestFiles,
       runNative,
       againstRef,
     });
+
+    let report = devReport;
+    const maxPages = Number(extractFlagValue(argv, '--max-pages')) || 3;
+
+    if (liveMode || targetUrlFlag) {
+      try {
+        const runLiveCheck = async (urlToAudit: string, allowLocal: boolean): Promise<AuditReport> => {
+          const webStart = new Date().toISOString();
+          const webOut = await runDualModeAudit(urlToAudit, {
+            allowLocalScans: allowLocal,
+            maxPages,
+            authHeaders,
+            probeMedia,
+          });
+          return buildWebsiteAuditReport({
+            id: `audit_web_${crypto.randomBytes(5).toString('hex')}`,
+            targetUrl: urlToAudit,
+            scanMode: webOut.scanMode,
+            issues: webOut.issues,
+            summary: webOut.summary,
+            pagesScanned: webOut.pagesScanned,
+            maxPages,
+            startedAt: webStart,
+            completedAt: new Date().toISOString(),
+          });
+        };
+
+        const webReport = targetUrlFlag
+          ? await runLiveCheck(targetUrlFlag, allowLocalScans || /^https?:\/\/(?:127\.0\.0\.1|localhost)/i.test(targetUrlFlag))
+          : await withBootedLocalApp(targetDir, startCmd, (liveUrl) => runLiveCheck(liveUrl, true));
+
+        report = mergeDevAndWebsiteReports(devReport, webReport);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : 'Live runtime verification failed.');
+        return 3;
+      }
+    }
 
     if (saveEnabled) {
       saveLocalAudit(targetDir, {
         command: 'scan',
         target: targetDir,
         targetDir,
+        meta: {
+          liveMode,
+          startCmd,
+          liveUrl: targetUrlFlag,
+          maxPages,
+          probeMedia,
+          allowLocalScans,
+        },
         report,
       });
     }
@@ -1400,7 +1933,9 @@ async function runCli(argv: string[]): Promise<number> {
 
   if (subcommand === 'audit') {
     const domain = args[0];
-    const target = args[1];
+    const ideaFlag = extractFlagValue(argv, '--idea');
+    const daysFlag = extractFlagValue(argv, '--days');
+    const target = args[1] || (domain === 'business' && ideaFlag ? ideaFlag : undefined);
     if (!domain || !target) {
       console.error('Usage: shipcheck audit <website|development|business|automation|launch> <target>');
       return 2;
@@ -1429,7 +1964,10 @@ async function runCli(argv: string[]): Promise<number> {
         const competitorFlags = extractAllFlagValues(argv, '--competitor');
         const segmentFlag = extractFlagValue(argv, '--segment') as BusinessSegment | undefined;
         const stageFlag = extractFlagValue(argv, '--stage') as BusinessStage | undefined;
-        let bizInput;
+        const parsedDays = daysFlag ? Number(daysFlag) : undefined;
+        const lookbackDays = parsedDays && Number.isFinite(parsedDays) ? parsedDays : undefined;
+
+        let bizInput: Partial<import('../backend/src/scanner/businessEngine.ts').BusinessAuditInput> & { targetLabel: string };
         if (/^https?:\/\//i.test(target)) {
           bizInput = {
             targetLabel: target,
@@ -1437,11 +1975,18 @@ async function runCli(argv: string[]): Promise<number> {
           };
         } else {
           const resolved = path.resolve(process.cwd(), target);
-          if (!fs.existsSync(resolved)) {
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+            bizInput = parseBusinessOfferContent(fs.readFileSync(resolved, 'utf8'), path.basename(resolved));
+          } else if (stageFlag === 'idea' || Boolean(ideaFlag)) {
+            bizInput = {
+              targetLabel: ideaFlag || target,
+              ideaQuery: ideaFlag || target,
+              stage: 'idea',
+            };
+          } else {
             console.error(`Business offer file not found: ${resolved}`);
             return 2;
           }
-          bizInput = parseBusinessOfferContent(fs.readFileSync(resolved, 'utf8'), path.basename(resolved));
         }
 
         const mergedCompetitors =
@@ -1449,9 +1994,14 @@ async function runCli(argv: string[]): Promise<number> {
             ? [...(bizInput.competitorUrls ?? []), ...competitorFlags]
             : bizInput.competitorUrls;
 
+        const effectiveStage = stageFlag || bizInput.stage || (ideaFlag ? 'idea' : undefined);
+        const effectiveIdeaQuery = ideaFlag || bizInput.ideaQuery;
+
         const report = await runBusinessAudit({
           ...bizInput,
-          stage: stageFlag || bizInput.stage,
+          ...(effectiveIdeaQuery ? { ideaQuery: effectiveIdeaQuery } : {}),
+          ...(lookbackDays || bizInput.lookbackDays ? { lookbackDays: lookbackDays ?? bizInput.lookbackDays } : {}),
+          stage: effectiveStage,
           segment: segmentFlag || bizInput.segment,
           competitorUrls: mergedCompetitors,
           allowLocalScans,
@@ -1463,7 +2013,9 @@ async function runCli(argv: string[]): Promise<number> {
             command: 'audit-business',
             target,
             meta: {
-              stage: stageFlag || bizInput.stage,
+              stage: effectiveStage,
+              ideaQuery: effectiveIdeaQuery,
+              lookbackDays: lookbackDays ?? bizInput.lookbackDays,
               segment: segmentFlag || bizInput.segment,
               competitorUrls: mergedCompetitors,
               allowLocalScans,
@@ -1481,28 +2033,74 @@ async function runCli(argv: string[]): Promise<number> {
 
     if (domain === 'automation') {
       try {
-        const resolved = path.resolve(process.cwd(), target);
-        if (!fs.existsSync(resolved)) {
-          console.error(`Automation workflow JSON file not found: ${resolved}`);
-          return 2;
+        let report: AuditReport;
+        let displayLabel = target;
+        let storedTarget = target;
+
+        if (/^https?:\/\//i.test(target)) {
+          report = await auditMcpEndpoint(target, {
+            targetLabel: target,
+            allowLocalScans,
+            bearerToken: mcpToken,
+            authHeaders,
+          });
+        } else {
+          const resolved = path.resolve(process.cwd(), target);
+          if (!fs.existsSync(resolved)) {
+            console.error(`Automation target not found: ${resolved}`);
+            return 2;
+          }
+          storedTarget = resolved;
+          if (fs.statSync(resolved).isDirectory()) {
+            displayLabel = path.basename(resolved);
+            report = await auditAgentCodebase(resolved, {
+              allowLocalScans,
+              mcpToken,
+            });
+          } else {
+            const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8')) as
+              | AutomationWorkflowSpec
+              | { mcpServers?: Record<string, { url?: string; command?: string }> };
+            if ('mcpServers' in parsed && parsed.mcpServers && typeof parsed.mcpServers === 'object') {
+              const httpEntries = Object.entries(parsed.mcpServers).filter(
+                ([, cfg]) => cfg?.url && /^https?:\/\//i.test(cfg.url)
+              );
+              if (httpEntries.length > 0 && httpEntries[0][1].url) {
+                displayLabel = `${httpEntries[0][0]} (${path.basename(resolved)})`;
+                report = await auditMcpEndpoint(httpEntries[0][1].url, {
+                  targetLabel: httpEntries[0][0],
+                  allowLocalScans,
+                  bearerToken: mcpToken,
+                  authHeaders,
+                });
+              } else {
+                report = await auditAgentCodebase(path.dirname(resolved), {
+                  allowLocalScans,
+                  mcpToken,
+                });
+              }
+            } else {
+              const workflow = parsed as AutomationWorkflowSpec;
+              displayLabel = workflow.name || path.basename(resolved);
+              report = await runAutomationAudit({
+                targetLabel: displayLabel,
+                workflow,
+                executeDrills,
+                allowLocalScans,
+              });
+            }
+          }
         }
-        const workflow = JSON.parse(fs.readFileSync(resolved, 'utf8')) as AutomationWorkflowSpec;
-        const report = await runAutomationAudit({
-          targetLabel: workflow.name || path.basename(resolved),
-          workflow,
-          executeDrills,
-          allowLocalScans,
-        });
 
         if (saveEnabled) {
           saveLocalAudit(process.cwd(), {
             command: 'audit-automation',
-            target: resolved,
-            meta: { executeDrills, allowLocalScans },
+            target: storedTarget,
+            meta: { executeDrills, allowLocalScans, mcpToken },
             report,
           });
         }
-        outputAuditReport(report, workflow.name || path.basename(resolved), format);
+        outputAuditReport(report, displayLabel, format);
         return exitCodeForVerdict(report.verdict, { findings: report.findings });
       } catch (err) {
         console.error(err instanceof Error ? err.message : 'Automation audit execution failed.');
@@ -1536,6 +2134,32 @@ async function runCli(argv: string[]): Promise<number> {
               buildDevelopmentAuditReport(resolvedDev, staticRes, { ingestFiles, runNative }).report
             );
           }
+        }
+
+        if (!webArg && (liveMode || startCmd) && devArg && fs.existsSync(path.resolve(process.cwd(), devArg)) && fs.statSync(path.resolve(process.cwd(), devArg)).isDirectory()) {
+          const resolvedDevDir = path.resolve(process.cwd(), devArg);
+          await withBootedLocalApp(resolvedDevDir, startCmd, async (liveUrl) => {
+            const webStart = new Date().toISOString();
+            const webOut = await runDualModeAudit(liveUrl, {
+              allowLocalScans: true,
+              maxPages,
+              authHeaders,
+              probeMedia,
+            });
+            domainReports.push(
+              buildWebsiteAuditReport({
+                id: `audit_web_${crypto.randomBytes(5).toString('hex')}`,
+                targetUrl: liveUrl,
+                scanMode: webOut.scanMode,
+                issues: webOut.issues,
+                summary: webOut.summary,
+                pagesScanned: webOut.pagesScanned,
+                maxPages,
+                startedAt: webStart,
+                completedAt: new Date().toISOString(),
+              })
+            );
+          });
         }
 
         if (webArg) {
@@ -1590,20 +2214,37 @@ async function runCli(argv: string[]): Promise<number> {
         }
 
         if (autoArg) {
-          const resolvedAuto = path.resolve(process.cwd(), autoArg);
-          const loaded = loadJsonReportOrNull(resolvedAuto);
-          if (loaded) {
-            domainReports.push(loaded);
-          } else {
-            const workflow = JSON.parse(fs.readFileSync(resolvedAuto, 'utf8')) as AutomationWorkflowSpec;
+          if (/^https?:\/\//i.test(autoArg)) {
             domainReports.push(
-              await runAutomationAudit({
-                targetLabel: workflow.name || path.basename(resolvedAuto),
-                workflow,
-                executeDrills,
+              await auditMcpEndpoint(autoArg, {
+                targetLabel: autoArg,
                 allowLocalScans,
+                bearerToken: mcpToken,
+                authHeaders,
               })
             );
+          } else {
+            const resolvedAuto = path.resolve(process.cwd(), autoArg);
+            if (fs.statSync(resolvedAuto).isDirectory()) {
+              domainReports.push(
+                await auditAgentCodebase(resolvedAuto, { allowLocalScans, mcpToken })
+              );
+            } else {
+              const loaded = loadJsonReportOrNull(resolvedAuto);
+              if (loaded) {
+                domainReports.push(loaded);
+              } else {
+                const workflow = JSON.parse(fs.readFileSync(resolvedAuto, 'utf8')) as AutomationWorkflowSpec;
+                domainReports.push(
+                  await runAutomationAudit({
+                    targetLabel: workflow.name || path.basename(resolvedAuto),
+                    workflow,
+                    executeDrills,
+                    allowLocalScans,
+                  })
+                );
+              }
+            }
           }
         }
 
@@ -1627,6 +2268,8 @@ async function runCli(argv: string[]): Promise<number> {
               probeMedia,
               executeDrills,
               allowLocalScans,
+              liveMode,
+              startCmd,
             },
             report,
           });
@@ -1799,16 +2442,15 @@ async function runCli(argv: string[]): Promise<number> {
     }
     const extraFlags = argv.filter((a) => a.startsWith('-'));
     if (stored.command === 'scan' && stored.targetDir) {
-      const staticResult = scanCodebaseDirectory(stored.targetDir);
-      const { report, legacy } = buildDevelopmentAuditReport(stored.targetDir, staticResult, {
-        ingestFiles,
-        runNative,
-      });
-      if (saveEnabled) {
-        saveLocalAudit(stored.targetDir, { ...stored, report });
-      }
-      outputAuditReport(report, path.basename(stored.targetDir), format, legacy, stored.targetDir);
-      return exitCodeForVerdict(report.verdict, { findings: report.findings });
+      const recheckArgv = ['scan', stored.targetDir];
+      if (stored.meta?.liveMode) recheckArgv.push('--live');
+      if (stored.meta?.startCmd) recheckArgv.push('--start', stored.meta.startCmd);
+      if (stored.meta?.liveUrl) recheckArgv.push('--url', stored.meta.liveUrl);
+      if (stored.meta?.maxPages) recheckArgv.push('--max-pages', String(stored.meta.maxPages));
+      if (stored.meta?.probeMedia === false) recheckArgv.push('--no-media');
+      if (stored.meta?.allowLocalScans) recheckArgv.push('--allow-local');
+      recheckArgv.push(...extraFlags);
+      return runCli(recheckArgv);
     }
     if (stored.command === 'audit-website') {
       const recheckArgv = ['audit', 'website', stored.target];
@@ -1822,6 +2464,8 @@ async function runCli(argv: string[]): Promise<number> {
       const recheckArgv = ['audit', 'business', stored.target];
       if (stored.meta?.segment) recheckArgv.push('--segment', stored.meta.segment);
       if (stored.meta?.stage) recheckArgv.push('--stage', stored.meta.stage);
+      if (stored.meta?.ideaQuery) recheckArgv.push('--idea', stored.meta.ideaQuery);
+      if (stored.meta?.lookbackDays) recheckArgv.push('--days', String(stored.meta.lookbackDays));
       if (stored.meta?.allowLocalScans) recheckArgv.push('--allow-local');
       for (const comp of stored.meta?.competitorUrls ?? []) {
         recheckArgv.push('--competitor', comp);
@@ -1833,6 +2477,7 @@ async function runCli(argv: string[]): Promise<number> {
       const recheckArgv = ['audit', 'automation', stored.target];
       if (stored.meta?.executeDrills) recheckArgv.push('--execute-drills');
       if (stored.meta?.allowLocalScans) recheckArgv.push('--allow-local');
+      if (stored.meta?.mcpToken) recheckArgv.push('--mcp-token', stored.meta.mcpToken);
       recheckArgv.push(...extraFlags);
       return runCli(recheckArgv);
     }
@@ -1845,6 +2490,8 @@ async function runCli(argv: string[]): Promise<number> {
       if (stored.meta?.notApplicable?.length) {
         recheckArgv.push('--not-applicable', stored.meta.notApplicable.join(','));
       }
+      if (stored.meta?.liveMode) recheckArgv.push('--live');
+      if (stored.meta?.startCmd) recheckArgv.push('--start', stored.meta.startCmd);
       if (stored.meta?.maxPages) recheckArgv.push('--max-pages', String(stored.meta.maxPages));
       if (stored.meta?.probeMedia === false) recheckArgv.push('--no-media');
       if (stored.meta?.executeDrills) recheckArgv.push('--execute-drills');

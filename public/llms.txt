@@ -1,0 +1,10 @@
+# ShipCheck
+> Evidence-first pre-launch verification gate across Development CLI, Website & UX (Playwright Chromium), Business Economics, Automation & MCP, and Complete Launch audits.
+
+## Endpoints & Docs
+- Web Scanner: `/`
+- Pricing & Plans: `/pricing`
+- AI Agent & MCP Setup: `/agents`
+- Agent Skill Definition: `/SKILL.md`
+- MCP JSON-RPC Endpoint: `POST /api/mcp`
+- Policy Benchmarks: `GET /api/benchmarks`

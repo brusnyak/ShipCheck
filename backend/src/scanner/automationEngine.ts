@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   AUDIT_SCHEMA_VERSION,
   consolidateFindings,
@@ -13,6 +15,7 @@ import {
   DEFAULT_POLICY_BENCHMARKS,
   type TunablePolicyBenchmarks,
 } from '../../../shared/policyBenchmarks.ts';
+import { sanitizeAuthHeaders } from '../security/headers.ts';
 import { normalizeAndValidateUrl } from '../security/ssrf.ts';
 
 export interface AutomationWorkflowSpec {
@@ -580,6 +583,677 @@ export async function runAutomationAudit(
     schemaVersion: AUDIT_SCHEMA_VERSION,
     id: `audit_auto_${crypto.randomBytes(5).toString('hex')}`,
     targetFingerprint: `auto:${sha256Short(JSON.stringify(spec))}`,
+    domains: ['automation'],
+    policyVersion: DEFAULT_POLICY_VERSION,
+    verdict,
+    checks,
+    findings,
+    evidence,
+    limitations,
+    assumptions,
+    startedAt,
+    completedAt: new Date().toISOString(),
+  };
+}
+
+export interface McpAuditOptions {
+  targetLabel?: string;
+  allowLocalScans?: boolean;
+  bearerToken?: string;
+  authHeaders?: Record<string, string>;
+  benchmarks?: TunablePolicyBenchmarks;
+}
+
+interface McpToolDescriptor {
+  name?: string;
+  description?: string;
+  inputSchema?: {
+    type?: string;
+    properties?: Record<string, unknown>;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
+}
+
+const HIGH_RISK_MCP_TOOL_REGEX =
+  /(?:shell|bash|exec|eval|cmd|terminal|sql|drop|delete|remove|refund|charge|transfer|payout|deploy|publish|trigger|write|update|create|send_email)/i;
+const CRITICAL_UNAUTH_MCP_TOOL_REGEX =
+  /(?:shell|bash|exec|eval|cmd|terminal|drop|delete_db|transfer|payout)/i;
+
+export async function auditMcpEndpoint(
+  rawUrl: string,
+  options: McpAuditOptions = {}
+): Promise<AuditReport> {
+  const startedAt = new Date().toISOString();
+  const benchmarks = options.benchmarks ?? DEFAULT_POLICY_BENCHMARKS;
+  const allowLocalScans = Boolean(options.allowLocalScans);
+  const validated = await normalizeAndValidateUrl(rawUrl, { allowLocalScans });
+  const mcpUrl = validated.normalizedUrl;
+  const parsedUrl = new URL(mcpUrl);
+  const isLoopback =
+    parsedUrl.hostname === '127.0.0.1' ||
+    parsedUrl.hostname === 'localhost' ||
+    parsedUrl.hostname === '::1';
+
+  const baseHeaders: Record<string, string> = {
+    ...(sanitizeAuthHeaders(options.authHeaders) ?? {}),
+  };
+  if (options.bearerToken?.trim()) {
+    baseHeaders.Authorization = `Bearer ${options.bearerToken.trim()}`;
+  }
+  const suppliedAuth = Boolean(baseHeaders.Authorization || Object.keys(baseHeaders).length > 0);
+
+  const evidence: Evidence[] = [];
+  const rawFindings: Finding[] = [];
+  const checks: AuditCheck[] = [];
+  const limitations: string[] = [];
+  const assumptions: string[] = [
+    `Live MCP endpoint probed via JSON-RPC 2.0 (initialize + tools/list) under policy ${benchmarks.version}.`,
+  ];
+
+  // 1. JSON-RPC initialize handshake
+  let initStatus = 0;
+  let initJson: Record<string, unknown> | null = null;
+  try {
+    const initRes = await postJsonWithTimeout(
+      mcpUrl,
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          clientInfo: { name: 'shipcheck-mcp-auditor', version: '1.0.0' },
+          capabilities: {},
+        },
+      },
+      baseHeaders
+    );
+    initStatus = initRes.status;
+    initJson = initRes.json;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network failure';
+    evidence.push({
+      id: 'ev_mcp_connect_err',
+      kind: 'observation',
+      source: 'shipcheck-mcp-auditor',
+      capturedAt: new Date().toISOString(),
+      locator: mcpUrl,
+      excerpt: `Failed to reach MCP endpoint: ${msg}`,
+      confidence: 'high',
+    });
+    rawFindings.push({
+      id: 'f_mcp_unreachable',
+      ruleId: 'auto/mcp-endpoint-unreachable',
+      domain: 'automation',
+      title: 'Live MCP endpoint unreachable',
+      description: `POST ${mcpUrl} failed during MCP initialize handshake: ${msg}`,
+      severity: 'critical',
+      confidence: 'high',
+      blocker: true,
+      evidenceIds: ['ev_mcp_connect_err'],
+      remediation: 'Ensure the MCP server is running and accepts JSON-RPC 2.0 POST requests.',
+      verificationCriteria: [`Verify POST ${mcpUrl} responds to JSON-RPC initialize.`],
+    });
+    checks.push({
+      id: 'auto/mcp-handshake',
+      title: 'MCP JSON-RPC 2.0 initialize handshake',
+      domain: 'automation',
+      required: true,
+      status: 'error',
+      evidenceIds: ['ev_mcp_connect_err'],
+      reason: msg,
+    });
+    const evidenceMap = new Map(evidence.map((e) => [e.id, e]));
+    const findings = consolidateFindings(rawFindings, evidenceMap);
+    return {
+      schemaVersion: AUDIT_SCHEMA_VERSION,
+      id: `audit_mcp_${crypto.randomBytes(5).toString('hex')}`,
+      targetFingerprint: `mcp:${sha256Short(mcpUrl)}`,
+      domains: ['automation'],
+      policyVersion: DEFAULT_POLICY_VERSION,
+      verdict: evaluateAuditVerdict(checks, findings),
+      checks,
+      findings,
+      evidence,
+      limitations,
+      assumptions,
+      startedAt,
+      completedAt: new Date().toISOString(),
+    };
+  }
+
+  if ((initStatus === 401 || initStatus === 403) && !suppliedAuth) {
+    evidence.push({
+      id: 'ev_mcp_auth_challenge',
+      kind: 'observation',
+      source: 'shipcheck-mcp-auditor',
+      capturedAt: new Date().toISOString(),
+      locator: mcpUrl,
+      excerpt: `MCP endpoint returned HTTP ${initStatus} without bearer token (authentication enforced).`,
+      confidence: 'high',
+    });
+    checks.push(
+      {
+        id: 'auto/mcp-auth-boundary',
+        title: 'MCP endpoint authentication boundary',
+        domain: 'automation',
+        required: true,
+        status: 'passed',
+        evidenceIds: ['ev_mcp_auth_challenge'],
+      },
+      {
+        id: 'auto/mcp-tool-schemas',
+        title: 'MCP tools/list schema & risk inspection',
+        domain: 'automation',
+        required: true,
+        status: 'unassessed',
+        evidenceIds: ['ev_mcp_auth_challenge'],
+        reason: 'Endpoint enforces authentication; pass --mcp-token or authHeaders to inspect registered tools.',
+      }
+    );
+    limitations.push(
+      'Authenticated MCP endpoint rejected unauthenticated initialize; supply --mcp-token to inspect tool schemas.'
+    );
+    const evidenceMap = new Map(evidence.map((e) => [e.id, e]));
+    const findings = consolidateFindings(rawFindings, evidenceMap);
+    return {
+      schemaVersion: AUDIT_SCHEMA_VERSION,
+      id: `audit_mcp_${crypto.randomBytes(5).toString('hex')}`,
+      targetFingerprint: `mcp:${sha256Short(mcpUrl)}`,
+      domains: ['automation'],
+      policyVersion: DEFAULT_POLICY_VERSION,
+      verdict: evaluateAuditVerdict(checks, findings),
+      checks,
+      findings,
+      evidence,
+      limitations,
+      assumptions,
+      startedAt,
+      completedAt: new Date().toISOString(),
+    };
+  }
+
+  const initResult = (initJson?.result ?? null) as Record<string, unknown> | null;
+  const initOk = initStatus >= 200 && initStatus < 300 && Boolean(initResult?.protocolVersion || initResult?.serverInfo);
+  const serverInfo = (initResult?.serverInfo ?? {}) as { name?: string; version?: string };
+
+  evidence.push({
+    id: 'ev_mcp_init',
+    kind: 'observation',
+    source: 'shipcheck-mcp-auditor',
+    capturedAt: new Date().toISOString(),
+    locator: mcpUrl,
+    excerpt: `HTTP ${initStatus} | server=${serverInfo.name || 'unknown'}@${serverInfo.version || '?'} | protocol=${String(initResult?.protocolVersion || 'unknown')}`,
+    confidence: 'high',
+  });
+
+  if (!initOk) {
+    rawFindings.push({
+      id: 'f_mcp_bad_init',
+      ruleId: 'auto/mcp-invalid-handshake',
+      domain: 'automation',
+      title: `MCP initialize handshake failed (HTTP ${initStatus})`,
+      description: `POST ${mcpUrl} did not return a valid JSON-RPC 2.0 initialize result.`,
+      severity: 'critical',
+      confidence: 'high',
+      blocker: true,
+      evidenceIds: ['ev_mcp_init'],
+      remediation: 'Implement JSON-RPC 2.0 initialize returning protocolVersion, capabilities, and serverInfo.',
+      verificationCriteria: ['POST initialize returns HTTP 200 with result.protocolVersion.'],
+    });
+  }
+
+  checks.push({
+    id: 'auto/mcp-handshake',
+    title: 'MCP JSON-RPC 2.0 initialize handshake',
+    domain: 'automation',
+    required: true,
+    status: initOk ? 'passed' : 'failed',
+    evidenceIds: ['ev_mcp_init'],
+  });
+
+  // 2. Inspect tools/list
+  const toolsRes = await postJsonWithTimeout(
+    mcpUrl,
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    baseHeaders
+  );
+  const toolsResult = (toolsRes.json?.result ?? null) as { tools?: McpToolDescriptor[] } | null;
+  const tools = Array.isArray(toolsResult?.tools) ? toolsResult.tools : [];
+
+  evidence.push({
+    id: 'ev_mcp_tools',
+    kind: 'observation',
+    source: 'shipcheck-mcp-auditor',
+    capturedAt: new Date().toISOString(),
+    locator: mcpUrl,
+    artifactHash: sha256Short(JSON.stringify(tools)),
+    excerpt: `tools/list returned HTTP ${toolsRes.status} with ${tools.length} tool(s): ${tools.map((t) => t.name).filter(Boolean).slice(0, 8).join(', ') || 'none'}`,
+    confidence: 'high',
+  });
+
+  // Auth boundary assessment when no auth headers were required
+  if (!suppliedAuth && toolsRes.status >= 200 && toolsRes.status < 300) {
+    const highRiskNames = tools
+      .map((t) => t.name || '')
+      .filter((name) => HIGH_RISK_MCP_TOOL_REGEX.test(name));
+    const criticalUnauthNames = highRiskNames.filter((name) =>
+      CRITICAL_UNAUTH_MCP_TOOL_REGEX.test(name)
+    );
+
+    if (criticalUnauthNames.length > 0 && !isLoopback) {
+      rawFindings.push({
+        id: 'f_mcp_unauth_crit',
+        ruleId: 'auto/mcp-unauthenticated-critical-tools',
+        domain: 'automation',
+        title: `Unauthenticated MCP endpoint exposes high-risk tools: ${criticalUnauthNames.join(', ')}`,
+        description: `Public MCP endpoint ${mcpUrl} allows unauthenticated tools/list and exposes destructive/execution tools.`,
+        severity: 'critical',
+        confidence: 'high',
+        blocker: true,
+        evidenceIds: ['ev_mcp_tools'],
+        remediation: 'Require Bearer token / OAuth authentication on HTTP MCP endpoints before exposing mutating tools.',
+        verificationCriteria: ['Unauthenticated POST to MCP endpoint returns HTTP 401.'],
+      });
+      checks.push({
+        id: 'auto/mcp-auth-boundary',
+        title: 'MCP endpoint authentication boundary',
+        domain: 'automation',
+        required: true,
+        status: 'failed',
+        evidenceIds: ['ev_mcp_tools'],
+      });
+    } else if (highRiskNames.length > 0) {
+      rawFindings.push({
+        id: 'f_mcp_unauth_warn',
+        ruleId: 'auto/mcp-unauthenticated-endpoint',
+        domain: 'automation',
+        title: `MCP endpoint responds without bearer authentication (${highRiskNames.length} action tool(s))`,
+        description: `${mcpUrl} accepted unauthenticated initialize/tools/list calls while exposing state-changing or network tools (${highRiskNames.slice(0, 4).join(', ')}).`,
+        severity: isLoopback ? 'low' : 'medium',
+        confidence: 'high',
+        blocker: false,
+        evidenceIds: ['ev_mcp_tools'],
+        remediation: 'Configure bearer token auth (e.g., SHIPCHECK_MCP_TOKEN) before exposing this MCP server outside localhost.',
+        verificationCriteria: ['Verify unauthenticated MCP requests return HTTP 401 in production.'],
+      });
+      checks.push({
+        id: 'auto/mcp-auth-boundary',
+        title: 'MCP endpoint authentication boundary',
+        domain: 'automation',
+        required: true,
+        status: 'passed',
+        evidenceIds: ['ev_mcp_tools'],
+      });
+    } else {
+      checks.push({
+        id: 'auto/mcp-auth-boundary',
+        title: 'MCP endpoint authentication boundary',
+        domain: 'automation',
+        required: true,
+        status: 'passed',
+        evidenceIds: ['ev_mcp_tools'],
+      });
+    }
+  } else {
+    checks.push({
+      id: 'auto/mcp-auth-boundary',
+      title: 'MCP endpoint authentication boundary',
+      domain: 'automation',
+      required: true,
+      status: 'passed',
+      evidenceIds: ['ev_mcp_init'],
+    });
+  }
+
+  let toolSchemaFailed = toolsRes.status >= 400 || !Array.isArray(toolsResult?.tools);
+  if (toolSchemaFailed) {
+    rawFindings.push({
+      id: 'f_mcp_tools_list_fail',
+      ruleId: 'auto/mcp-tools-list-failed',
+      domain: 'automation',
+      title: `MCP tools/list failed (HTTP ${toolsRes.status})`,
+      description: 'MCP server failed to return a tools array from tools/list.',
+      severity: 'critical',
+      confidence: 'high',
+      blocker: true,
+      evidenceIds: ['ev_mcp_tools'],
+      remediation: 'Return { tools: [...] } from JSON-RPC tools/list.',
+      verificationCriteria: ['Verify tools/list returns HTTP 200 with a tools array.'],
+    });
+  } else {
+    const missingSchemas: string[] = [];
+    const missingDescriptions: string[] = [];
+    for (const tool of tools) {
+      const name = tool.name || '(unnamed)';
+      if (!tool.inputSchema || tool.inputSchema.type !== 'object') {
+        missingSchemas.push(name);
+      }
+      if (!tool.description || tool.description.trim().length < 10) {
+        missingDescriptions.push(name);
+      }
+    }
+
+    if (missingSchemas.length > 0) {
+      toolSchemaFailed = true;
+      rawFindings.push({
+        id: 'f_mcp_missing_schema',
+        ruleId: 'auto/mcp-missing-input-schema',
+        domain: 'automation',
+        title: `MCP tools missing typed object inputSchema: ${missingSchemas.join(', ')}`,
+        description: 'Tools without JSON Schema object definitions invite malformed LLM arguments and runtime injection.',
+        severity: 'high',
+        confidence: 'high',
+        blocker: true,
+        evidenceIds: ['ev_mcp_tools'],
+        remediation: 'Add explicit JSON Schema (type: "object", properties, required) to every MCP tool.',
+        verificationCriteria: ['Confirm every tool in tools/list includes an object inputSchema.'],
+      });
+    }
+
+    if (missingDescriptions.length > 0) {
+      rawFindings.push({
+        id: 'f_mcp_weak_desc',
+        ruleId: 'auto/mcp-weak-tool-descriptions',
+        domain: 'automation',
+        title: `MCP tools lack clear descriptions: ${missingDescriptions.join(', ')}`,
+        description: 'Vague or empty tool descriptions increase mis-invocations by LLM planners.',
+        severity: 'medium',
+        confidence: 'high',
+        blocker: false,
+        evidenceIds: ['ev_mcp_tools'],
+        remediation: 'Provide concise descriptions specifying side effects, inputs, and preconditions for each tool.',
+        verificationCriteria: ['Ensure every MCP tool has >= 10 char description.'],
+      });
+    }
+
+    if (tools.length > 40) {
+      rawFindings.push({
+        id: 'f_mcp_tool_bloat',
+        ruleId: 'auto/mcp-tool-surface-bloat',
+        domain: 'automation',
+        title: `Large MCP tool surface (${tools.length} tools) may degrade tool selection accuracy`,
+        description: 'Exposing >40 tools on one MCP endpoint bloats agent system prompts and increases mis-routing.',
+        severity: 'low',
+        confidence: 'medium',
+        blocker: false,
+        evidenceIds: ['ev_mcp_tools'],
+        remediation: 'Group or scope MCP tools by domain (<40 per server endpoint).',
+        verificationCriteria: ['Keep exposed MCP tools focused and <= 40 per endpoint.'],
+      });
+    }
+  }
+
+  checks.push({
+    id: 'auto/mcp-tool-schemas',
+    title: 'MCP tools/list schema & risk inspection',
+    domain: 'automation',
+    required: true,
+    status: toolSchemaFailed ? 'failed' : 'passed',
+    evidenceIds: ['ev_mcp_tools'],
+  });
+
+  const evidenceMap = new Map(evidence.map((e) => [e.id, e]));
+  const findings = consolidateFindings(rawFindings, evidenceMap);
+  const verdict = evaluateAuditVerdict(checks, findings);
+
+  return {
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    id: `audit_mcp_${crypto.randomBytes(5).toString('hex')}`,
+    targetFingerprint: `mcp:${sha256Short(`${mcpUrl}|${tools.length}`)}`,
+    domains: ['automation'],
+    policyVersion: DEFAULT_POLICY_VERSION,
+    verdict,
+    checks,
+    findings,
+    evidence,
+    limitations,
+    assumptions,
+    startedAt,
+    completedAt: new Date().toISOString(),
+  };
+}
+
+function collectAgentCodeFiles(rootDir: string): string[] {
+  const ignored = new Set([
+    'node_modules',
+    '.git',
+    'dist',
+    'bin',
+    'build',
+    '.next',
+    'coverage',
+    'playwright-report',
+    '.shipcheck',
+    'tests',
+    'eval',
+  ]);
+  const results: string[] = [];
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (ignored.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && /\.(?:ts|tsx|js|jsx|mjs|cjs|py)$/i.test(entry.name)) {
+        const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+        if (
+          rel === 'scripts/shipcheck-code.ts' ||
+          rel === 'backend/src/scanner/automationEngine.ts' ||
+          rel.includes('.test.') ||
+          rel.includes('.spec.')
+        ) {
+          continue;
+        }
+        results.push(full);
+      }
+    }
+  };
+  walk(rootDir);
+  return results;
+}
+
+export async function auditAgentCodebase(
+  rootDir: string,
+  options: {
+    allowLocalScans?: boolean;
+    mcpToken?: string;
+    benchmarks?: TunablePolicyBenchmarks;
+  } = {}
+): Promise<AuditReport> {
+  const startedAt = new Date().toISOString();
+  const benchmarks = options.benchmarks ?? DEFAULT_POLICY_BENCHMARKS;
+  const resolvedRoot = path.resolve(rootDir);
+  const files = collectAgentCodeFiles(resolvedRoot);
+
+  const evidence: Evidence[] = [];
+  const rawFindings: Finding[] = [];
+  const checks: AuditCheck[] = [];
+  const limitations: string[] = [];
+  const assumptions: string[] = [
+    `Agent codebase & MCP config audited statically under policy ${benchmarks.version}.`,
+  ];
+
+  let agentFilesDetected = 0;
+  let hasUnsafeToolExec = false;
+  let hasUnboundedLoop = false;
+  let hasMissingTokenCap = false;
+
+  const llmCallRegex =
+    /\b(?:generateContent|chat\.completions\.create|messages\.create|generateText|streamText)\s*\(/g;
+  const loopRegex = /\bwhile\s*\(\s*true\s*\)|for\s*\(\s*;\s*;\s*\)/g;
+  const unsafeExecRegex = /\b(?:eval|new\s+Function|execSync|child_process\.exec)\s*\(/g;
+
+  for (const absPath of files) {
+    const relPath = path.relative(resolvedRoot, absPath).replace(/\\/g, '/');
+    const content = fs.readFileSync(absPath, 'utf8');
+    const isAgentFile =
+      /@google\/genai|openai|@anthropic-ai|langchain|@modelcontextprotocol\/sdk|ai\/rsc|maxSteps|tools\/list/i.test(
+        content
+      );
+    if (!isAgentFile) continue;
+
+    agentFilesDetected += 1;
+    const evId = `ev_agent_file_${agentFilesDetected}`;
+    evidence.push({
+      id: evId,
+      kind: 'source',
+      source: 'shipcheck-agent-static-scanner',
+      capturedAt: startedAt,
+      locator: relPath,
+      artifactHash: sha256Short(content),
+      excerpt: `Detected AI/MCP integration patterns in ${relPath}.`,
+      confidence: 'high',
+    });
+
+    if (unsafeExecRegex.test(content) && !content.includes('shipcheck-ignore')) {
+      hasUnsafeToolExec = true;
+      rawFindings.push({
+        id: `f_agent_exec_${agentFilesDetected}`,
+        ruleId: 'auto/agent-unsafe-tool-execution',
+        domain: 'automation',
+        title: `Agent/MCP module invokes unsafe dynamic execution (${relPath})`,
+        description: `${relPath} combines LLM/MCP integration with dynamic code evaluation or shell exec without isolation.`,
+        severity: 'critical',
+        confidence: 'high',
+        blocker: true,
+        evidenceIds: [evId],
+        remediation: 'Never pass LLM/tool arguments into dynamic eval or shell exec; use typed dispatch tables.',
+        verificationCriteria: [`Remove unsafe dynamic execution calls from ${relPath}.`],
+      });
+    }
+
+    if (loopRegex.test(content) && !/(?:maxSteps|maxIterations|maxTurns|circuitBreaker|abortSignal)/i.test(content)) {
+      hasUnboundedLoop = true;
+      rawFindings.push({
+        id: `f_agent_loop_${agentFilesDetected}`,
+        ruleId: 'auto/agent-unbounded-loop',
+        domain: 'automation',
+        title: `Potentially unbounded agent execution loop in ${relPath}`,
+        description: `${relPath} uses an infinite while(true)/for(;;) loop without explicit maxSteps, maxIterations, or abortSignal caps.`,
+        severity: 'high',
+        confidence: 'medium',
+        blocker: true,
+        evidenceIds: [evId],
+        remediation: 'Enforce explicit maxSteps/maxIterations and a per-run cost/timeout budget.',
+        verificationCriteria: [`Add explicit step limit and AbortSignal termination in ${relPath}.`],
+      });
+    }
+
+    if (
+      llmCallRegex.test(content) &&
+      !/(?:maxOutputTokens|max_tokens|maxTokens)/i.test(content)
+    ) {
+      hasMissingTokenCap = true;
+      rawFindings.push({
+        id: `f_agent_tokens_${agentFilesDetected}`,
+        ruleId: 'auto/agent-missing-token-budget',
+        domain: 'automation',
+        title: `LLM inference call lacks maxOutputTokens / max_tokens cap (${relPath})`,
+        description: `${relPath} invokes an LLM SDK without setting explicit output token caps.`,
+        severity: 'medium',
+        confidence: 'medium',
+        blocker: false,
+        evidenceIds: [evId],
+        remediation: 'Set maxOutputTokens / max_tokens on inference calls to bound latency and cost.',
+        verificationCriteria: [`Configure output token limit on LLM calls in ${relPath}.`],
+      });
+    }
+  }
+
+  // Check .mcp.json if present
+  const mcpJsonPath = path.join(resolvedRoot, '.mcp.json');
+  const mcpReports: AuditReport[] = [];
+  if (fs.existsSync(mcpJsonPath)) {
+    try {
+      const mcpDoc = JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8')) as {
+        mcpServers?: Record<string, { url?: string; command?: string }>;
+      };
+      const servers = Object.entries(mcpDoc.mcpServers ?? {});
+      evidence.push({
+        id: 'ev_agent_mcp_json',
+        kind: 'source',
+        source: '.mcp.json',
+        capturedAt: startedAt,
+        locator: '.mcp.json',
+        excerpt: `Declared ${servers.length} MCP server(s): ${servers.map(([k]) => k).join(', ')}`,
+        confidence: 'high',
+      });
+      for (const [name, cfg] of servers) {
+        if (cfg.url && /^https?:\/\//i.test(cfg.url) && !cfg.url.includes('${')) {
+          try {
+            const sub = await auditMcpEndpoint(cfg.url, {
+              targetLabel: name,
+              allowLocalScans: options.allowLocalScans,
+              bearerToken: options.mcpToken,
+              benchmarks,
+            });
+            mcpReports.push(sub);
+          } catch (err) {
+            limitations.push(
+              `Skipped live probe of MCP server "${name}" (${cfg.url}): ${err instanceof Error ? err.message : 'unreachable'}`
+            );
+          }
+        }
+      }
+    } catch {
+      limitations.push('Found .mcp.json but failed to parse JSON.');
+    }
+  }
+
+  if (agentFilesDetected === 0 && mcpReports.length === 0) {
+    checks.push({
+      id: 'auto/agent-code-guardrails',
+      title: 'Agent SDK & tool safety guardrails',
+      domain: 'automation',
+      required: false,
+      status: 'not_applicable',
+      evidenceIds: [],
+      reason: 'No AI agent SDK calls or live .mcp.json HTTP servers detected in directory.',
+    });
+  } else {
+    checks.push(
+      {
+        id: 'auto/agent-code-guardrails',
+        title: 'Agent SDK & tool execution safety',
+        domain: 'automation',
+        required: true,
+        status: hasUnsafeToolExec || hasUnboundedLoop ? 'failed' : 'passed',
+        evidenceIds: evidence.slice(0, 4).map((e) => e.id),
+      },
+      {
+        id: 'auto/agent-token-budgets',
+        title: 'LLM token & loop budget caps',
+        domain: 'automation',
+        required: false,
+        status: hasMissingTokenCap ? 'failed' : 'passed',
+        evidenceIds: evidence.slice(0, 4).map((e) => e.id),
+      }
+    );
+  }
+
+  for (const sub of mcpReports) {
+    checks.push(...sub.checks);
+    rawFindings.push(...sub.findings);
+    evidence.push(...sub.evidence);
+    limitations.push(...sub.limitations);
+  }
+
+  const evidenceMap = new Map(evidence.map((e) => [e.id, e]));
+  const findings = consolidateFindings(rawFindings, evidenceMap);
+  const verdict = evaluateAuditVerdict(checks, findings);
+
+  return {
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    id: `audit_agent_${crypto.randomBytes(5).toString('hex')}`,
+    targetFingerprint: `agent:${sha256Short(`${resolvedRoot}|${agentFilesDetected}`)}`,
     domains: ['automation'],
     policyVersion: DEFAULT_POLICY_VERSION,
     verdict,

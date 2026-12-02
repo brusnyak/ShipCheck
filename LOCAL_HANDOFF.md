@@ -9,43 +9,40 @@ Always reflects your latest edits to `scripts/`, `shared/policyBenchmarks.ts`, a
 
 ```bash
 npx tsx scripts/shipcheck-code.ts . --with-native
+npx tsx scripts/shipcheck-code.ts . --live --max-pages 3
 npx tsx scripts/shipcheck-code.ts eval
 npx tsx scripts/shipcheck-code.ts audit business offer.md --allow-local
-npx tsx scripts/shipcheck-code.ts audit automation workflow.json --execute-drills --allow-local
-npx tsx scripts/shipcheck-code.ts audit launch . --web https://your-app.com --biz offer.md --auto workflow.json
+npx tsx scripts/shipcheck-code.ts audit automation http://127.0.0.1:3000/api/mcp --allow-local
+npx tsx scripts/shipcheck-code.ts audit automation . --allow-local
+npx tsx scripts/shipcheck-code.ts audit launch . --live --biz offer.md --auto . --allow-local
 ```
 
-### Option B — Compiled Binary (`npx .` / `npm link`)
-`package.json` maps `"bin": { "shipcheck": "./bin/shipcheck.mjs" }`.
+### Option B — Standalone `npx` Package (`packages/shipcheck-cli`) & `npx .`
+`npm run build:cli` compiles both `bin/shipcheck.mjs` and the standalone `packages/shipcheck-cli/dist/shipcheck.mjs` (`@brusnyak/shipcheck`, which only requires `cheerio` + `playwright` and runs against any directory outside this repo via `npx`).
 
-> **Why `npx .` can surprise you:**
-> 1. **Stale bundle drift:** `npx .` executes `bin/shipcheck.mjs`, **not** `scripts/shipcheck-code.ts`. Whenever you edit TypeScript source files, you **must** run `npm run build:cli` first or `npx .` will execute old code.
-> 2. **CWD lock-in:** `npx .` only resolves inside the ShipCheck root directory. Running `npx .` inside another repo invokes *that* repo's package binary (or errors).
-> 3. **Monorepo dependencies:** `bin/shipcheck.mjs` marks npm dependencies external (`--packages=external`), so it still relies on this repo's `node_modules/` (including Express, Prisma, Playwright, Stripe). Long-term, extract `packages/cli` into a dedicated publishable npm package (e.g., `@brusnyak/shipcheck`).
+> **Note:** Always run `npm run build:cli` after editing TypeScript files before invoking `npx .` or `npx ./packages/shipcheck-cli`.
 
 ```bash
-npm run build:cli                              # Rebuild bin/shipcheck.mjs after TS edits
-npx . --with-native                            # Static + npm run lint + npm test
+npm run build:cli                              # Rebuild bin/shipcheck.mjs + packages/shipcheck-cli/dist/shipcheck.mjs
+npx ./packages/shipcheck-cli /path/to/repo     # Run standalone against any external project
+npx ./packages/shipcheck-cli audit business --idea "ai invoice reminder" --days 30
+npx . --with-native                            # Static + npm run lint + npm test (plus Go/Rust/Python fallbacks)
+npx . --live --max-pages 2                     # Static Dev checks + boot local app + Playwright audit
+npx . --live --start "npm run dev" --max-pages 2
 npx . https://your-app.com                     # Live website runtime audit
 npx . tool.sarif                               # External SARIF 2.1.0 ingest
 npx . eval                                     # 16-case ground-truth evaluation suite
 npx . gate --policy release                    # Verify fresh git/file fingerprint (exit 4 if stale)
 ```
 
-To expose the `shipcheck` command in other folders (still backed by this repo's `bin/shipcheck.mjs`):
-
-```bash
-npm install && npm run build:cli && npm link
-```
-
 ---
 
 ## 2. Domain Packs & Current Implementation Scope
 
-- **Development (`scripts/shipcheck-code.ts`)**: Regex-based static secret/sink checks, optional native `npm run lint` / `npm test` (`--with-native`), external SARIF ingestion, git diff targeting (`verify --against`), and fingerprint-invalidating release gates stored in `.shipcheck/`.
-- **Website & UX (`backend/src/scanner/engine.ts`)**: Playwright Chromium primary + `cheerio` HTTP fallback. HTTP fallback explicitly marks `CONSOLE` and `MOBILE` `unassessed` (`UNVERIFIED`) unless static regex checks trigger concrete findings.
-- **Business (`backend/src/scanner/businessEngine.ts`)**: Evaluates self-reported unit economics against Bessemer/OpenView benchmarks, probes live offer & competitor HTML with `cheerio` (static HTML only—not headless browser), and requires paid customer/commitment + buyer interview proof (`biz/demand-evidence`, `biz/willingness-to-pay`).
-- **Automation (`backend/src/scanner/automationEngine.ts`)**: Validates permission allowlists, HITL gates, retry/step/cost ceilings, kill switches, and optionally runs 3 HTTP failure drills (`--execute-drills` against `drillTarget.baseUrl` using `Idempotency-Key`, `simulateDownstreamStatus: 503`, and `/kill-switch`).
+- **Development (`scripts/shipcheck-code.ts`)**: Static secret/sink checks, `.env`/`.env.example`/`.gitignore` parity, `dist/` bundle secret leak scan, client hardcoded `localhost` URLs, unprotected mutating route checks, `--with-native` (`lint`/`typecheck`/`tsc`/`test` plus Python `ruff`/`pytest`, Go `go vet`/`go test`, Rust `cargo check`/`cargo test`), `--live` local app booting + Playwright crawl, external SARIF ingestion, git diff targeting (`verify --against`), and fingerprint-invalidating release gates stored in `.shipcheck/`.
+- **Website & UX (`backend/src/scanner/engine.ts`)**: Playwright Chromium primary (auto-discovered via `browserResolver.ts`) + `cheerio` HTTP fallback. HTTP fallback explicitly marks `CONSOLE` and `MOBILE` `unassessed` (`UNVERIFIED`) unless static regex checks trigger concrete findings.
+- **Business (`backend/src/scanner/businessEngine.ts` + `marketSignalEngine.ts`)**: Supports `--stage idea` for pre-build validation (live 30d + 12m signals from HN Algolia, GitHub, npm, Reddit, Google Search/News RSS, and Playwright competitor discovery; emits `high` warning if demand or paid precedent is missing), plus launched/prelaunch unit economics, live CRO/GEO checks, and customer/interview proof.
+- **Automation (`backend/src/scanner/automationEngine.ts`)**: Audits live HTTP MCP endpoints (`auditMcpEndpoint` via JSON-RPC `initialize` + `tools/list`), inspects agent codebases & `.mcp.json` statically (`auditAgentCodebase`), validates workflow permission allowlists, HITL gates, retry/step/cost ceilings, and kill switches, and optionally runs 3 controlled HTTP failure drills (`--execute-drills`).
 - **Complete Launch (`backend/src/scanner/launchEngine.ts`)**: Non-compensatory merger across Development, Website, Business, and Automation reports with cross-domain contradiction checks.
 
 *For known weirdness, synthetic score bridging, and heuristic pitfalls to challenge or replace, see [`ARCHITECTURE_AND_CRITIQUE.md`](./ARCHITECTURE_AND_CRITIQUE.md).*
@@ -75,6 +72,6 @@ Workflow for tuning rules from real experience:
 ```bash
 npm run lint         # TypeScript check (tsc --noEmit)
 npm run build        # Compiles bin/shipcheck.mjs + Vite frontend bundle
-npm test             # 35 Vitest tests (unit + 16-case eval + API integration)
-npm run test:e2e     # Playwright Chromium E2E tests (Website + Business UI)
+npm test             # 48 Vitest tests (unit + 16-case eval + API integration)
+npm run test:e2e     # 3 Playwright Chromium E2E tests (Website + Business + Automation UI)
 ```

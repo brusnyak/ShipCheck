@@ -1,4 +1,7 @@
 import { defineConfig } from '@playwright/test';
+import { resolveChromiumExecutablePath } from './backend/src/scanner/browserResolver.ts';
+
+const executablePath = resolveChromiumExecutablePath();
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -7,6 +10,10 @@ export default defineConfig({
   use: {
     baseURL: 'http://127.0.0.1:3000',
     headless: true,
+    launchOptions: {
+      ...(executablePath ? { executablePath } : {}),
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+    },
   },
   webServer: {
     command: 'ALLOW_LOCAL_SCANS=true ENABLE_DEMO_FIXTURE=true npm run dev',

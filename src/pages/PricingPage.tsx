@@ -123,7 +123,7 @@ export function PricingPage({ onNavigate }: PricingPageProps) {
           Ship confidently on Audit, Base, or Pro
         </h1>
         <p className="text-base text-zinc-600 dark:text-zinc-400 leading-relaxed">
-          Start free with Audit for quick pre-launch checks, or upgrade via Stripe to unlock deeper site crawls, private staging scorecards, and multi-project PR gates.
+          Start on the free Audit tier with no credit card required, or upgrade via Stripe for deeper crawls, private staging scorecards, and multi-project PR gates — cancel anytime.
         </p>
       </div>
 

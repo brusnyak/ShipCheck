@@ -650,4 +650,18 @@ describe('ShipCheck API integration tests', () => {
       else process.env.SHIPCHECK_MCP_TOKEN = prevToken;
     }
   });
+
+  it('POST /api/audits (domain=automation) audits a live MCP HTTP endpoint when mcpUrl is supplied', async () => {
+    const mcpAuditRes = await request(server)
+      .post('/api/audits')
+      .send({
+        domain: 'automation',
+        target: `${baseUrl}/api/mcp`,
+        mcpUrl: `${baseUrl}/api/mcp`,
+      });
+    expect(mcpAuditRes.status).toBe(202);
+    expect(mcpAuditRes.body.domain).toBe('automation');
+    expect(mcpAuditRes.body.report.checks.find((c: any) => c.id === 'auto/mcp-handshake')?.status).toBe('passed');
+    expect(mcpAuditRes.body.report.checks.find((c: any) => c.id === 'auto/mcp-tool-schemas')?.status).toBe('passed');
+  });
 });
