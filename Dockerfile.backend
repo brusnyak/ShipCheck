@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   openssl \
   && rm -rf /var/lib/apt/lists/*
 
-COPY package.json package-lock.json* bun.lock* ./
+COPY package.json package-lock.json* bun.lock* .npmrc ./
 COPY backend/prisma ./backend/prisma
 
 RUN npm ci --ignore-scripts || npm install --ignore-scripts
