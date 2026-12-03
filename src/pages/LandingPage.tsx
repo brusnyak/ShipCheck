@@ -483,7 +483,7 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
   const maxPagesLabel = plan?.maxPagesPerScan ?? 2;
   const activePack = packs.find((p) => p.id === selectedDomain) ?? packs[0];
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shipcheck.vercel.app';
-  const cliScanCmd = 'npx . --with-native';
+  const cliScanCmd = 'npx lingonberry-check . --with-native';
   const setupCmd = `curl -fsSL "${origin}/api/setup" | sh`;
 
   return (
@@ -1027,7 +1027,7 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
                 Complete Launch Gate (Non-Compensatory Cross-Domain Due Diligence)
               </div>
               <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                Composes Website runtime inspection with Business and Automation inputs. Any missing domain or unresolved blocker prevents READY. For local repo static+native checks, include CLI reports via <span className="font-mono">npx . audit launch</span>.
+                Composes Website runtime inspection with Business and Automation inputs. Any missing domain or unresolved blocker prevents READY. For local repo static+native checks, include CLI reports via <span className="font-mono">npx lingonberry-check audit launch</span>.
               </p>
 
               <label className="block space-y-1 text-xs">

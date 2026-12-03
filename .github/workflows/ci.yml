@@ -61,6 +61,7 @@ jobs:
 
       - name: Run Playwright E2E suite
         env:
+          SHIPCHECK_E2E_PRODUCTION: "true"
           ALLOW_LOCAL_SCANS: "true"
           ENABLE_DEMO_FIXTURE: "true"
         run: npm run test:e2e

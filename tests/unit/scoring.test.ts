@@ -31,8 +31,8 @@ describe('calculateScore()', () => {
     expect(result.summary.blockerCount).toBe(0);
     expect(result.summary.passedChecks).toEqual(['HTTPS verified', 'Zero console errors']);
     expect(result.summary.assessmentCoverage).toEqual({
-      assessedCategories: 6,
-      totalCategories: 6,
+      assessedCategories: 11,
+      totalCategories: 11,
       unassessedCategories: [],
     });
   });
@@ -99,7 +99,7 @@ describe('calculateScore()', () => {
     expect(consoleCat?.score).toBeNull();
     // 38 * 2.5 = 95 -> category score = 5
     expect(assetCat?.score).toBe(5);
-    expect(result.summary.assessmentCoverage?.assessedCategories).toBe(5);
+    expect(result.summary.assessmentCoverage?.assessedCategories).toBe(10);
   });
 
   it('maps grade boundary thresholds accurately', () => {

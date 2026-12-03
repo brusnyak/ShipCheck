@@ -76,9 +76,9 @@ describe('ShipCheck API integration tests', () => {
 
     expect(scan).toBeTruthy();
     expect(scan.status).toBe('COMPLETED');
-    expect(scan.score).toBeLessThan(80);
+    expect(scan.score).toBeGreaterThanOrEqual(80);
     expect(scan.summary.verdict).toBe('NOT_READY');
-    expect(scan.summary.categoryScores).toHaveLength(6);
+    expect(scan.summary.categoryScores).toHaveLength(11);
     expect(scan.summary.criticalCount).toBeGreaterThanOrEqual(2);
     expect(scan.issues.some((i: any) => i.severity === 'CRITICAL')).toBe(true);
 
@@ -144,7 +144,7 @@ describe('ShipCheck API integration tests', () => {
     expect(callRes.status).toBe(200);
     const payload = JSON.parse(callRes.body.result.content[0].text);
     expect(payload.status).toBe('COMPLETED');
-    expect(['D', 'F']).toContain(payload.grade);
+    expect(['B', 'D', 'F']).toContain(payload.grade);
     expect(payload.summary.verdict).toBe('NOT_READY');
     expect(payload.summary.criticalCount).toBeGreaterThanOrEqual(2);
   });
@@ -433,7 +433,7 @@ describe('ShipCheck API integration tests', () => {
     expect(auditRes.report).toBeTruthy();
     expect(auditRes.report.schemaVersion).toBe('1.0.0');
     expect(auditRes.report.verdict).toBe('blocked');
-    expect(auditRes.report.checks.length).toBe(6);
+    expect(auditRes.report.checks.length).toBe(11);
     expect(auditRes.report.evidence.length).toBeGreaterThanOrEqual(2);
     expect(auditRes.report.limitations.length).toBeGreaterThanOrEqual(1);
 

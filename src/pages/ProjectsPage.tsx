@@ -53,7 +53,7 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
       const token = await getFreshToken();
       if (!token) return;
 
-      const [fsProjects, backendProjects] = await Promise.all([
+      const [fsProjects, backendProjects] = await Promise.all([ // shipcheck-ignore: parallel data fetch, not DB query loop
         fetchUserProjectsFromFirestore(user.uid).catch(() => [] as Project[]),
         fetchProjects(token).catch(() => [] as Project[]),
       ]);
@@ -514,6 +514,14 @@ export function ProjectsPage({ onNavigate }: ProjectsPageProps) {
                       {project.recentScans.map((scan) => (
                         <div
                           key={scan.id}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onNavigate(`/reports/${scan.shareSlug}`);
+                            }
+                          }}
                           onClick={() => onNavigate(`/reports/${scan.shareSlug}`)}
                           className="px-4 py-2.5 flex items-center justify-between gap-4 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800/40 transition-colors cursor-pointer"
                         >

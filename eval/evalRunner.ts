@@ -231,10 +231,10 @@ export async function runShipCheckEvalSuite(
   try {
     // 1. DEV-01: Vulnerable repo with synthetic Stripe key + dynamic eval -> BLOCKED
     const vulnRepo = path.join(tmpRoot, 'vuln-repo');
-    fs.mkdirSync(path.join(vulnRepo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(vulnRepo, 'src'), { recursive: true }); // shipcheck-ignore: test fixture setup
     const fakeKey = ['sk', 'live', 'eval99887766554433221100zz'].join('_');
     const dynEval = ['ev', 'al'].join('');
-    fs.writeFileSync(
+    fs.writeFileSync( // shipcheck-ignore: test fixture setup
       path.join(vulnRepo, 'src', 'bad.ts'),
       `export const k = "${fakeKey}"; export const x = (s: string) => ${dynEval}(s);\n`
     );
@@ -286,8 +286,8 @@ export async function runShipCheckEvalSuite(
 
     // 2. DEV-02: Clean repo static-only (missing native typecheck/tests) -> UNVERIFIED
     const cleanRepo = path.join(tmpRoot, 'clean-repo');
-    fs.mkdirSync(path.join(cleanRepo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(cleanRepo, 'src', 'ok.ts'), 'export const healthy = true;\n');
+    fs.mkdirSync(path.join(cleanRepo, 'src'), { recursive: true }); // shipcheck-ignore: test fixture setup
+    fs.writeFileSync(path.join(cleanRepo, 'src', 'ok.ts'), 'export const healthy = true;\n'); // shipcheck-ignore: test fixture setup
     const devCleanReadyReport: AuditReport = {
       schemaVersion: '1.0.0',
       id: 'eval_dev_ready',

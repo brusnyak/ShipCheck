@@ -1,6 +1,6 @@
-# ShipCheck — Local Usage, `npx .` Pitfalls & Benchmark Tuning
+# ShipCheck — Local Usage & Benchmark Tuning
 
-## 1. CLI Invocation Options (Avoid `npx .` Staleness)
+## 1. CLI Invocation Options
 
 ShipCheck has two ways to run locally:
 
@@ -17,24 +17,22 @@ npx tsx scripts/shipcheck-code.ts audit automation . --allow-local
 npx tsx scripts/shipcheck-code.ts audit launch . --live --biz offer.md --auto . --allow-local
 ```
 
-### Option B — Standalone `npx` Package (`packages/shipcheck-cli`) & `npx .`
-`npm run build:cli` compiles both `bin/shipcheck.mjs` and the standalone `packages/shipcheck-cli/dist/shipcheck.mjs` (`@brusnyak/shipcheck`, which only requires `cheerio` + `playwright` and runs against any directory outside this repo via `npx`).
-
-> **Note:** Always run `npm run build:cli` after editing TypeScript files before invoking `npx .` or `npx ./packages/shipcheck-cli`.
+### Option B — Built standalone package (`packages/shipcheck-cli`, published as `lingonberry-check`)
+Run `npm run build:cli` after editing TypeScript, otherwise the bundle is stale.
 
 ```bash
-npm run build:cli                              # Rebuild bin/shipcheck.mjs + packages/shipcheck-cli/dist/shipcheck.mjs
-npx ./packages/shipcheck-cli /path/to/repo     # Run standalone against any external project
-npx ./packages/shipcheck-cli idea "ai invoice reminder" --days 30
-npx . --fix-prompt                             # Copy-ready fix prompt for coding agents
-npx . hook install                             # Install 2s pre-push git hook
-npx . --with-native                            # Static + npm run lint + npm test (plus Go/Rust/Python fallbacks)
-npx . --live --max-pages 2                     # Static Dev checks + boot local app + Playwright audit
-npx . --live --start "npm run dev" --max-pages 2
-npx . https://your-app.com                     # Live website runtime audit
-npx . tool.sarif                               # External SARIF 2.1.0 ingest
-npx . eval                                     # 16-case ground-truth evaluation suite
-npx . gate --policy release                    # Verify fresh git/file fingerprint (exit 4 if stale)
+npm run build:cli
+npx ./packages/shipcheck-cli /path/to/repo
+npx ./packages/shipcheck-cli . --fix-prompt
+npx ./packages/shipcheck-cli . --live --max-pages 2
+npx ./packages/shipcheck-cli eval
+npx ./packages/shipcheck-cli gate --policy release
+```
+
+Publish (owner only, after `npm login`):
+
+```bash
+cd packages/shipcheck-cli && npm publish --access public
 ```
 
 ---
@@ -62,9 +60,9 @@ Workflow for tuning rules from real experience:
    ```bash
    npx tsx scripts/shipcheck-code.ts eval
    ```
-4. If distributing the compiled CLI, rebuild before running `npx .`:
+4. If distributing the compiled CLI, rebuild first:
    ```bash
-   npm run build:cli && npx . eval
+   npm run build:cli && npx ./packages/shipcheck-cli eval
    ```
 
 ---
@@ -74,6 +72,6 @@ Workflow for tuning rules from real experience:
 ```bash
 npm run lint         # TypeScript check (tsc --noEmit)
 npm run build        # Compiles bin/shipcheck.mjs + Vite frontend bundle
-npm test             # 50 Vitest tests (unit + 16-case eval + API integration)
-npm run test:e2e     # 3 Playwright Chromium E2E tests (Website + Business + Automation UI)
+npm test             # Vitest: unit, 16-case eval, API integration
+npm run test:e2e     # Playwright browser tests
 ```

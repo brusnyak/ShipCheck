@@ -27,16 +27,23 @@ export interface ScoreResult {
 
 export const CATEGORY_WEIGHTS: Record<IssueCategory, number> = {
   [IssueCategory.SECURITY]: 1.6,
+  [IssueCategory.DATABASE]: 1.6,
   [IssueCategory.NETWORK]: 1.4,
+  [IssueCategory.PERFORMANCE]: 1.4,
   [IssueCategory.CONSOLE]: 1.3,
+  [IssueCategory.OBSERVABILITY]: 1.2,
+  [IssueCategory.RELIABILITY]: 1.2,
   [IssueCategory.BROKEN_ASSET]: 1.1,
   [IssueCategory.MOBILE]: 1.0,
+  [IssueCategory.ACCESSIBILITY]: 1.0,
   [IssueCategory.SEO]: 0.7,
 };
 
 export const SEVERITY_WEIGHTS: Record<IssueSeverity, number> = {
   [IssueSeverity.CRITICAL]: 38,
-  [IssueSeverity.WARNING]: 12,
+  [IssueSeverity.HIGH]: 24,
+  [IssueSeverity.MEDIUM]: 12,
+  [IssueSeverity.WARNING]: 6,
   [IssueSeverity.INFO]: 0,
 };
 
@@ -53,6 +60,11 @@ const ALL_CATEGORIES: IssueCategory[] = [
   IssueCategory.BROKEN_ASSET,
   IssueCategory.SEO,
   IssueCategory.SECURITY,
+  IssueCategory.DATABASE,
+  IssueCategory.PERFORMANCE,
+  IssueCategory.OBSERVABILITY,
+  IssueCategory.ACCESSIBILITY,
+  IssueCategory.RELIABILITY,
 ];
 
 export function gradeFromScore(score: number): LaunchGrade {

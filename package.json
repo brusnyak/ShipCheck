@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Pre-Launch & Deploy QA Scanner with Dual-Mode Playwright/HTTP Engine, Deploy Webhooks, PR Action, and MCP Integration",
   "bin": {
-    "shipcheck": "./bin/shipcheck.mjs"
+    "lingonberry-check": "./bin/shipcheck.mjs"
   },
   "repository": {
     "type": "git",
@@ -20,10 +20,13 @@
     "preview": "vite preview",
     "clean": "rm -rf dist bin server.js",
     "lint": "tsc --noEmit",
+    "check": "npm run lint && npm test && npm run build",
+    "check:release": "npm run check && SHIPCHECK_E2E_PRODUCTION=true npm run test:e2e -- --workers=1",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "mcp": "tsx mcp/shipcheck-mcp.ts",
     "shipcheck": "node bin/shipcheck.mjs",
+    "lingonberry-check": "node bin/shipcheck.mjs",
     "check:ship": "tsx scripts/shipcheck-code.ts .",
     "prisma:generate": "prisma generate --schema=backend/prisma/schema.prisma",
     "prisma:push": "prisma db push --schema=backend/prisma/schema.prisma",

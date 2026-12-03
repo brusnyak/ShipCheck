@@ -8,3 +8,4 @@
 - Agent Skill Definition: `/SKILL.md`
 - MCP JSON-RPC Endpoint: `POST /api/mcp`
 - Policy Benchmarks: `GET /api/benchmarks`
+- CLI: `npx lingonberry-check .`

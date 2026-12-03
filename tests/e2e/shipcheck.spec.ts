@@ -1,5 +1,16 @@
 import { expect, test } from '@playwright/test';
 
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status !== 'passed') return;
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+    await page.screenshot({ path: `output/playwright/report-${testInfo.title.includes('Business') ? 'business' : testInfo.title.includes('Automation') ? 'automation' : 'website'}-${width}.png`, animations: 'disabled' });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+  }
+});
+
 test('scans built-in broken target fixture and renders Critical issues on scorecard', async ({ page }) => {
   await page.goto('/');
 

@@ -27,10 +27,16 @@ const CATEGORY_CHECK_MAP: Record<IssueCategory, { id: string; title: string }> =
   [IssueCategory.BROKEN_ASSET]: { id: 'web/assets', title: 'Images & static asset loading' },
   [IssueCategory.SEO]: { id: 'web/seo-metadata', title: 'SEO & OpenGraph metadata' },
   [IssueCategory.SECURITY]: { id: 'web/security-headers', title: 'Transport & security headers' },
+  [IssueCategory.DATABASE]: { id: 'db/integrity', title: 'Database integrity & mutation safety' },
+  [IssueCategory.PERFORMANCE]: { id: 'perf/query-bounds', title: 'Query bounds & blocking I/O' },
+  [IssueCategory.OBSERVABILITY]: { id: 'obs/monitoring', title: 'Error monitoring & observability' },
+  [IssueCategory.ACCESSIBILITY]: { id: 'a11y/interaction', title: 'Keyboard & screen-reader interaction' },
+  [IssueCategory.RELIABILITY]: { id: 'rel/error-handling', title: 'Error handling & environment reliability' },
 };
-
 function mapSeverity(sev: IssueSeverity): FindingSeverity {
   if (sev === IssueSeverity.CRITICAL) return 'critical';
+  if (sev === IssueSeverity.HIGH) return 'high';
+  if (sev === IssueSeverity.MEDIUM) return 'medium';
   if (sev === IssueSeverity.WARNING) return 'medium';
   return 'info';
 }

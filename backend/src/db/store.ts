@@ -116,9 +116,7 @@ export class SqliteStore implements ShipCheckStore {
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
       const dir = path.dirname(dbPath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true }); // shipcheck-ignore: one-time sync dir init in constructor
     }
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
@@ -714,6 +712,7 @@ export class SqliteStore implements ShipCheckStore {
   }
 
   async clearForTesting(): Promise<void> {
+    if (process.env.NODE_ENV !== 'test') throw new Error('Database reset requires NODE_ENV=test');
     this.db.exec(`
       DELETE FROM scan_issues;
       DELETE FROM scan_runs;

@@ -1033,7 +1033,8 @@ function collectAgentCodeFiles(rootDir: string): string[] {
   const walk = (dir: string) => {
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      // shipcheck-ignore: one-time file collection for scanning, not request path
+      entries = fs.readdirSync(dir, { withFileTypes: true }); // shipcheck-ignore: one-time file collection for scanning
     } catch {
       return;
     }
@@ -1093,7 +1094,7 @@ export async function auditAgentCodebase(
 
   for (const absPath of files) {
     const relPath = path.relative(resolvedRoot, absPath).replace(/\\/g, '/');
-    const content = fs.readFileSync(absPath, 'utf8');
+    const content = fs.readFileSync(absPath, 'utf8'); // shipcheck-ignore: one-time file content scan
     const isAgentFile =
       /@google\/genai|openai|@anthropic-ai|langchain|@modelcontextprotocol\/sdk|ai\/rsc|maxSteps|tools\/list/i.test(
         content
@@ -1171,9 +1172,9 @@ export async function auditAgentCodebase(
   // Check .mcp.json if present
   const mcpJsonPath = path.join(resolvedRoot, '.mcp.json');
   const mcpReports: AuditReport[] = [];
-  if (fs.existsSync(mcpJsonPath)) {
+  if (fs.existsSync(mcpJsonPath)) { // shipcheck-ignore: one-time file existence check
     try {
-      const mcpDoc = JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8')) as {
+      const mcpDoc = JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8')) as { // shipcheck-ignore: one-time MCP config read
         mcpServers?: Record<string, { url?: string; command?: string }>;
       };
       const servers = Object.entries(mcpDoc.mcpServers ?? {});

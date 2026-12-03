@@ -1,3 +1,5 @@
+import { logger } from './logger';
+
 import compression from 'compression';
 import cors from 'cors';
 import express, { type Express } from 'express';

@@ -2,7 +2,19 @@
 
 ShipCheck is an **evidence-first pre-launch verification gate** for developers, indie builders, and AI coding agents. Unlike simple score aggregators, ShipCheck enforces a strict **non-compensatory verdict policy** (`READY`, `NEEDS WORK`, `BLOCKED`, `UNVERIFIED`): a passing security or lint score never hides a console crash, a broken mobile viewport, an unauthenticated mutating API, an open MCP endpoint, or unvalidated business economics.
 
-> **Inspecting technical trade-offs & heuristics?** Read [`ARCHITECTURE_AND_CRITIQUE.md`](./ARCHITECTURE_AND_CRITIQUE.md) for a candid breakdown of heuristics, `npx .` caveats, and areas to harden next.
+## Quick start
+
+```bash
+npx lingonberry-check .                         # static repo audit, never runs repo scripts
+npx lingonberry-check . --with-native           # adds your typecheck and tests
+npx lingonberry-check . --live                  # boots your app and audits it in Chromium
+npx lingonberry-check https://your-app.com      # audits a live URL
+npx lingonberry-check audit business offer.md   # checks offer economics and proof
+```
+
+> **Release status:** `lingonberry-check` is not on the npm registry yet. Until it is, clone this repo and run `npm install && npm run build:cli`, then use `npx ./packages/shipcheck-cli <target>`.
+
+Full command, CI and input reference: [`packages/shipcheck-cli/README.md`](./packages/shipcheck-cli/README.md). Known heuristic limits: [`ARCHITECTURE_AND_CRITIQUE.md`](./ARCHITECTURE_AND_CRITIQUE.md).
 
 ---
 
@@ -16,11 +28,9 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
 ---
 
 ## How ShipCheck Compares to Alternatives
-
 | Tool / Category | Primary Strength | Where ShipCheck Differs |
-| :--- | :--- | :--- |
-| **`npx ai-shipcheck` (`sinceaihq/ai-shipcheck`)** | Ultra-lightweight, zero-signup local codebase readiness scan across AI-generated repos. | ShipCheck adds **local app booting (`--live`) + Playwright headless Chromium**, live HTTP MCP server inspection, pre-build 30d/12m internet demand verification (`--stage idea`), rendered SaaS offer/GEO/CRO probing, SARIF ingest, CI webhooks, and MCP tools. Run standalone via `npx @brusnyak/shipcheck` (`packages/shipcheck-cli`) without installing the Express/Prisma/Firebase stack. |
-| **Snyk / Semgrep / Gitleaks** | Deep multi-language AST dataflow SAST, CVE dependency trees, and git-history secret scanning. | ShipCheck does fast static heuristics + `.env.example`/bundle/route checks and **ingests external SARIF 2.1.0** from Semgrep/Gitleaks/CodeQL, fusing those findings with runtime browser, business, and launch gates. |
+|---|---|---|
+| **Snyk / Semgrep / Gitleaks** | Deep multi-language AST dataflow SAST, CVE dependency trees, and git-history secret scanning. | ShipCheck does fast static heuristics + `.env.example`/bundle/route checks and **ingests external SARIF 2.1.0** from Semgrep/Gitleaks/CodeQL, fusing those findings with runtime browser, business, and launch gates.
 | **Playwright / Lighthouse / Checkly** | Custom E2E test authoring, synthetic monitoring, and deep Core Web Vitals lab diagnostics. | ShipCheck runs **zero-config** multi-page Chromium crawls automatically (console errors, network failures, `390×844` overflow screenshots, media Range/codec checks, security headers) with no per-app test scripts required. |
 | **`mcp-scan` (Invariant/Snyk) / Cisco AI Defense MCP Scanner** | Specialized tool-poisoning, YARA/LLM intent scanning, and tool-pinning ("rug pull") defense on local MCP configs. | ShipCheck audits **live HTTP MCP endpoints (`initialize` + `tools/list`)**, checks auth boundaries, schema hygiene, destructive/network tool blast radius, local `.mcp.json`/agent codebases, and failure drills alongside your web app & codebase. |
 
@@ -30,7 +40,7 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
 
 | Pack | What It Checks | Where It Runs |
 | :--- | :--- | :--- |
-| **Development** | Hardcoded secrets, `dist/` bundle secret leaks, `.env`/`.env.example`/`.gitignore` parity, `eval`/`new Function`, SQLi/XSS sinks, client `localhost` URLs, unprotected mutating routes, SARIF ingest, `--with-native` (`tsc`/lint/tests + Python `ruff`/`pytest`, Go, Rust fallbacks). | Local CLI (`scripts/shipcheck-code.ts`) |
+| **Development** | AI provider keys, missing LLM token limits, disabled TLS, JWT `none`, shell injection, open redirects, Supabase RLS gaps, hardcoded secrets, `dist/` bundle secret leaks, `.env`/`.env.example`/`.gitignore` parity, `eval`/`new Function`, SQLi/XSS sinks, client `localhost` URLs, unprotected mutating routes, SARIF ingest, `--with-native` (`tsc`/lint/tests + Python `ruff`/`pytest`, Go, Rust fallbacks). | Local CLI (`scripts/shipcheck-code.ts`) |
 | **Website & UX** | Headless Chromium crawl (`cheerio` HTTP fallback if unavailable), uncaught exceptions/`console.error`, `4xx`/`5xx` requests, `390×844` mobile overflow screenshots, broken `<img>` & `<video>`/`<audio>`/HLS/DASH media probes, Web Vitals, accessibility, SEO tags, and security headers. | Web UI, MCP, CI Webhook, `--live` CLI |
 | **Business** | Pre-build internet demand (`--stage idea`: HN Algolia, GitHub, npm, Reddit, Google Search/News 30d+12m + Playwright competitor discovery; emits `high` warning if sparse/zero paid precedent), Bessemer/OpenView unit-economics benchmarks, Baymard pricing-tier choice overload, GEO discovery (`/robots.txt`, `/sitemap.xml`, `/llms.txt`, JSON-LD), and live offer/competitor probing. | Web UI, MCP, CLI (`audit business`) |
 | **Automation** | Live HTTP MCP JSON-RPC endpoints (`initialize` + `tools/list` auth, schema completeness, risky tools), static agent codebase & `.mcp.json` guardrails (`auditAgentCodebase`), workflow manifest permission/budget/kill-switch checks, and optional controlled HTTP failure drills. | Web UI, MCP, CLI (`audit automation`) |
@@ -72,13 +82,13 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
 
 ---
 
-## Local Setup & CLI Usage
+## Contributor Setup (working on this repo)
 
 1. **Install & configure:**
    ```bash
    npm install
    cp .env.example .env
-   npm run build:cli   # Required before running bin/shipcheck.mjs or `npx .`
+   npm run build:cli   # Required before running the built CLI
    ```
 
 2. **Start the full-stack server (port `3000`):**
@@ -86,7 +96,7 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
    npm run dev
    ```
 
-3. **Run ShipCheck from the CLI:**
+3. **Run lingonberry-check from the CLI:**
    - **Recommended while developing locally** (runs `scripts/shipcheck-code.ts` directly with no stale bundle risk):
      ```bash
      npx tsx scripts/shipcheck-code.ts . --with-native --no-save
@@ -100,15 +110,11 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
      npx tsx scripts/shipcheck-code.ts audit launch . --live --biz offer.md --auto . --allow-local
      npx tsx scripts/shipcheck-code.ts eval
      ```
-   - **Standalone `npx` CLI package (`packages/shipcheck-cli` -> `@brusnyak/shipcheck`) & `npx .`:**
-     > `npm run build:cli` emits both `bin/shipcheck.mjs` and the standalone `packages/shipcheck-cli/dist/shipcheck.mjs` (only depends on `cheerio` + `playwright`, works outside this repo via `npx`).
+   - **Built standalone package (`packages/shipcheck-cli`, published as `lingonberry-check`):** depends only on `cheerio` + `playwright`.
      ```bash
      npm run build:cli
      npx ./packages/shipcheck-cli /path/to/any-repo
-     npx ./packages/shipcheck-cli idea "ai invoice reminder" --days 30
-     npx . --with-native
-     npx . --live --max-pages 2
-     npx . eval
+     npx ./packages/shipcheck-cli eval
      ```
    - See [`LOCAL_HANDOFF.md`](./LOCAL_HANDOFF.md) for flag combinations, SARIF ingestion, release gate checks, and benchmark tuning.
 
@@ -118,9 +124,9 @@ ShipCheck is an **evidence-first pre-launch verification gate** for developers, 
 
 - **TypeScript check:** `npm run lint` (`tsc --noEmit`)
 - **Build CLI bundle + Vite frontend:** `npm run build`
-- **Unit, 16-case ground-truth eval, and API integration tests (50 tests):** `npm test`
+- **Unit, 16-case synthetic eval, and API integration tests:** `npm test`
 - **Standalone eval benchmark (`shared/policyBenchmarks.ts`):** `npx tsx scripts/shipcheck-code.ts eval`
-- **Playwright E2E tests (3 browser E2E scenarios):** `npm run test:e2e`
+- **Playwright browser tests:** `npm run test:e2e`
 
 ---
 
@@ -145,7 +151,7 @@ Exposed MCP tools (`7` tools):
 - `shipcheck_get_report` — Fetch scorecard & findings by `shareSlug` or scan ID
 - `shipcheck_trigger_deploy_check` — Trigger tracked project deploy webhook audit
 
-*(Local source-code Development audits run strictly via CLI `npx tsx scripts/shipcheck-code.ts . --with-native` or `--live` so repository code never leaves your machine.)*
+*(Local source-code Development audits run strictly via CLI `npx lingonberry-check . --with-native` or `--live` so repository code never leaves your machine.)*
 
 ---
 

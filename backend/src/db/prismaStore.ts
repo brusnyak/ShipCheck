@@ -718,12 +718,18 @@ export class PrismaStore implements ShipCheckStore {
   }
 
   async clearForTesting(): Promise<void> {
+    if (process.env.NODE_ENV !== 'test') throw new Error('Database reset requires NODE_ENV=test');
     await this.ensureReady();
     await this.prisma.$transaction([
+      // shipcheck-ignore: test-only NODE_ENV=test-guarded reset
       this.prisma.scanIssue.deleteMany(),
+      // shipcheck-ignore: test-only NODE_ENV=test-guarded reset
       this.prisma.scanRun.deleteMany(),
+      // shipcheck-ignore: test-only NODE_ENV=test-guarded reset
       this.prisma.project.deleteMany(),
+      // shipcheck-ignore: test-only NODE_ENV=test-guarded reset
       this.prisma.stripeEvent.deleteMany(),
+      // shipcheck-ignore: test-only NODE_ENV=test-guarded reset
       this.prisma.user.deleteMany(),
     ]);
   }

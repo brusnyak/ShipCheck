@@ -1,3 +1,5 @@
+import { logger } from '../logger';
+
 import type { NextFunction, Request, Response } from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
@@ -74,7 +76,7 @@ export async function requireAuth(
     req.user = decoded;
     next();
   } catch (err) {
-    console.error('Firebase token verification failed:', err);
+    logger.error('Firebase token verification failed:', { error: String(err) });
     res.status(401).json({ error: 'Invalid or expired authentication session.' });
   }
 }

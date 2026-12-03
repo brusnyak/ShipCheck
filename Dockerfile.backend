@@ -12,13 +12,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY package.json package-lock.json* bun.lock* .npmrc ./
 COPY backend/prisma ./backend/prisma
 
-RUN npm ci --ignore-scripts || npm install --ignore-scripts
+RUN npm ci --ignore-scripts
 RUN npx prisma generate --schema=backend/prisma/schema.prisma
 RUN npx playwright install --with-deps chromium
 
 COPY tsconfig.json firebase-applet-config.json ./
 COPY server.ts ./
 COPY backend ./backend
+COPY shared ./shared
+COPY scripts ./scripts
+COPY mcp ./mcp
+COPY eval ./eval
+COPY packages ./packages
 COPY public ./public
 COPY index.html vite.config.ts ./
 COPY src ./src
@@ -44,6 +49,10 @@ COPY --from=builder /app/tsconfig.json ./
 COPY --from=builder /app/firebase-applet-config.json ./
 COPY --from=builder /app/server.ts ./
 COPY --from=builder /app/backend ./backend
+COPY --from=builder /app/shared ./shared
+COPY --from=builder /app/scripts ./scripts
+COPY --from=builder /app/mcp ./mcp
+COPY --from=builder /app/eval ./eval
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/dist ./dist
 

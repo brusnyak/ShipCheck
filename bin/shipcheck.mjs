@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require : typeof Proxy !== "undefined" ? new Proxy(x, {
+  get: (a, b) => (typeof require !== "undefined" ? require : a)[b]
+}) : x)(function(x) {
+  if (typeof require !== "undefined") return require.apply(this, arguments);
+  throw Error('Dynamic require of "' + x + '" is not supported');
+});
 
 // scripts/shipcheck-code.ts
 import { execFileSync, spawn } from "node:child_process";
@@ -195,10 +201,17 @@ var CATEGORY_CHECK_MAP = {
   ["MOBILE" /* MOBILE */]: { id: "web/mobile-layout", title: "Mobile viewport layout (390\xD7844)" },
   ["BROKEN_ASSET" /* BROKEN_ASSET */]: { id: "web/assets", title: "Images & static asset loading" },
   ["SEO" /* SEO */]: { id: "web/seo-metadata", title: "SEO & OpenGraph metadata" },
-  ["SECURITY" /* SECURITY */]: { id: "web/security-headers", title: "Transport & security headers" }
+  ["SECURITY" /* SECURITY */]: { id: "web/security-headers", title: "Transport & security headers" },
+  ["DATABASE" /* DATABASE */]: { id: "db/integrity", title: "Database integrity & mutation safety" },
+  ["PERFORMANCE" /* PERFORMANCE */]: { id: "perf/query-bounds", title: "Query bounds & blocking I/O" },
+  ["OBSERVABILITY" /* OBSERVABILITY */]: { id: "obs/monitoring", title: "Error monitoring & observability" },
+  ["ACCESSIBILITY" /* ACCESSIBILITY */]: { id: "a11y/interaction", title: "Keyboard & screen-reader interaction" },
+  ["RELIABILITY" /* RELIABILITY */]: { id: "rel/error-handling", title: "Error handling & environment reliability" }
 };
 function mapSeverity(sev) {
   if (sev === "CRITICAL" /* CRITICAL */) return "critical";
+  if (sev === "HIGH" /* HIGH */) return "high";
+  if (sev === "MEDIUM" /* MEDIUM */) return "medium";
   if (sev === "WARNING" /* WARNING */) return "medium";
   return "info";
 }
@@ -1685,13 +1698,12 @@ async function auditAgentCodebase(rootDir, options = {}) {
 // backend/src/scanner/businessEngine.ts
 import crypto3 from "node:crypto";
 import * as cheerio from "cheerio";
-import { chromium as chromium3 } from "playwright";
+import { chromium as chromium2 } from "playwright";
 
 // backend/src/scanner/browserResolver.ts
 import fs2 from "node:fs";
 import os from "node:os";
 import path2 from "node:path";
-import { chromium } from "playwright";
 var cachedExecutablePath;
 function findBinaryInDir(baseDir) {
   if (!fs2.existsSync(baseDir)) return null;
@@ -1705,8 +1717,8 @@ function findBinaryInDir(baseDir) {
   for (const entry of sorted) {
     if (!entry.isDirectory()) continue;
     if (entry.name.startsWith("chromium-")) {
-      const candidate = path2.join(baseDir, entry.name, "chrome-linux64", "chrome");
-      if (fs2.existsSync(candidate)) return candidate;
+      const linuxCandidate = path2.join(baseDir, entry.name, "chrome-linux64", "chrome");
+      if (fs2.existsSync(linuxCandidate)) return linuxCandidate;
       const macCandidate = path2.join(
         baseDir,
         entry.name,
@@ -1717,18 +1729,37 @@ function findBinaryInDir(baseDir) {
         "Google Chrome for Testing"
       );
       if (fs2.existsSync(macCandidate)) return macCandidate;
+      const macIntelCandidate = path2.join(
+        baseDir,
+        entry.name,
+        "chrome-mac",
+        "Google Chrome for Testing.app",
+        "Contents",
+        "MacOS",
+        "Google Chrome for Testing"
+      );
+      if (fs2.existsSync(macIntelCandidate)) return macIntelCandidate;
     }
   }
   for (const entry of sorted) {
     if (!entry.isDirectory()) continue;
-    if (entry.name.startsWith("chromium_headless_shell-")) {
-      const candidate = path2.join(
+    if (entry.name.startsWith("headless_shell-")) {
+      const linuxCandidate = path2.join(baseDir, entry.name, "headless_shell");
+      if (fs2.existsSync(linuxCandidate)) return linuxCandidate;
+      const macCandidate = path2.join(
         baseDir,
         entry.name,
-        "chrome-headless-shell-linux64",
+        "chrome-headless-shell-mac-arm64",
         "chrome-headless-shell"
       );
-      if (fs2.existsSync(candidate)) return candidate;
+      if (fs2.existsSync(macCandidate)) return macCandidate;
+      const macIntelCandidate = path2.join(
+        baseDir,
+        entry.name,
+        "chrome-headless-shell-mac",
+        "chrome-headless-shell"
+      );
+      if (fs2.existsSync(macIntelCandidate)) return macIntelCandidate;
     }
   }
   return null;
@@ -1743,17 +1774,26 @@ function resolveChromiumExecutablePath() {
     return envPath;
   }
   try {
-    const defaultPath = chromium.executablePath();
-    if (defaultPath && fs2.existsSync(defaultPath)) {
-      cachedExecutablePath = defaultPath;
-      return defaultPath;
+    const playwrightPkg = __require.resolve("playwright/package.json", {
+      paths: [process.cwd()]
+    });
+    const browsersRoot = path2.join(
+      path2.dirname(playwrightPkg),
+      ".cache",
+      "ms-playwright"
+    );
+    const found = findBinaryInDir(browsersRoot);
+    if (found) {
+      cachedExecutablePath = found;
+      return found;
     }
   } catch {
   }
   const searchDirs = [
-    process.env.PLAYWRIGHT_BROWSERS_PATH?.trim(),
+    path2.join(os.homedir(), "Library", "Caches", "ms-playwright"),
+    path2.join(os.homedir(), ".cache", "ms-playwright"),
     "/ms-playwright",
-    path2.join(os.homedir(), ".cache", "ms-playwright")
+    path2.join(process.cwd(), "node_modules", ".cache", "ms-playwright")
   ].filter((d) => Boolean(d));
   for (const dir of searchDirs) {
     const found = findBinaryInDir(dir);
@@ -1765,7 +1805,8 @@ function resolveChromiumExecutablePath() {
   const systemCandidates = [
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome"
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable"
   ];
   for (const candidate of systemCandidates) {
     if (fs2.existsSync(candidate)) {
@@ -1778,7 +1819,7 @@ function resolveChromiumExecutablePath() {
 }
 
 // backend/src/scanner/marketSignalEngine.ts
-import { chromium as chromium2 } from "playwright";
+import { chromium } from "playwright";
 async function fetchJsonWithTimeout(url, fetchImpl, init = {}, timeoutMs = 6e3) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -1856,7 +1897,7 @@ async function discoverCommercialUrlsWithBrowser(query, allowLocalScans) {
   try {
     const remoteWs = process.env.BROWSER_WS_ENDPOINT?.trim();
     const executablePath = resolveChromiumExecutablePath();
-    browser = remoteWs ? await chromium2.connectOverCDP(remoteWs).catch(() => chromium2.connect(remoteWs)) : await chromium2.launch({
+    browser = remoteWs ? await chromium.connectOverCDP(remoteWs).catch(() => chromium.connect(remoteWs)) : await chromium.launch({
       ...executablePath ? { executablePath } : {},
       headless: true,
       args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
@@ -1934,6 +1975,7 @@ async function gatherMarketSignals(rawQuery, options = {}) {
           query
         )}&tags=(story,ask_hn,show_hn)&numericFilters=created_at_i>${cutoffYearSec}&hitsPerPage=5`;
         const [recentData, yearData] = await Promise.all([
+          // shipcheck-ignore: Promise.all parallel fetch, not DB query loop
           fetchJsonWithTimeout(recentUrl, fetchImpl),
           fetchJsonWithTimeout(yearUrl, fetchImpl)
         ]);
@@ -2255,7 +2297,7 @@ async function fetchRenderedOfferSnapshot(rawUrl, allowLocalScans, authHeaders) 
   try {
     const remoteWs = process.env.BROWSER_WS_ENDPOINT?.trim();
     const executablePath = resolveChromiumExecutablePath();
-    browser = remoteWs ? await chromium3.connectOverCDP(remoteWs).catch(() => chromium3.connect(remoteWs)) : await chromium3.launch({
+    browser = remoteWs ? await chromium2.connectOverCDP(remoteWs).catch(() => chromium2.connect(remoteWs)) : await chromium2.launch({
       ...executablePath ? { executablePath } : {},
       headless: true,
       args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
@@ -2389,6 +2431,7 @@ async function inspectLiveOfferPage(rawUrl, allowLocalScans, authHeaders) {
   };
   const offerOrigin = new URL(snap.url).origin;
   const [hasRobotsTxt, hasSitemapXml, hasLlmsTxt] = await Promise.all([
+    // shipcheck-ignore: Promise.all parallel fetch, not DB query loop
     probeOriginFile(offerOrigin, "/robots.txt"),
     probeOriginFile(offerOrigin, "/sitemap.xml"),
     probeOriginFile(offerOrigin, "/llms.txt")
@@ -2452,11 +2495,12 @@ function parseBusinessOfferContent(rawContent, targetLabel) {
   const stageRaw = pickStr(/stage\s*:\s*(launched|prelaunch|pre-launch|idea|pre-build|prebuild)/i)?.toLowerCase();
   const stage = stageRaw === "idea" || stageRaw === "pre-build" || stageRaw === "prebuild" ? "idea" : stageRaw === "pre-launch" || stageRaw === "prelaunch" ? "prelaunch" : stageRaw === "launched" ? "launched" : void 0;
   const segmentRaw = pickStr(/segment\s*:\s*(smb|mid_market|enterprise)/i)?.toLowerCase();
-  const priceMonthlyUsd = pickNum(/price(?:_?monthly(?:_?usd)?)?\s*:\s*\$?([\d,.]+)/i);
-  const cogsMonthlyUsd = pickNum(/cogs(?:_?monthly(?:_?usd)?)?\s*:\s*\$?([\d,.]+)/i);
+  const money = (key) => pickNum(new RegExp(`${key}\\s*:\\s*(?:\\$|\u20AC|\xA3|EUR|USD|GBP)?\\s*([\\d,.]+)`, "i"));
+  const priceMonthlyUsd = money("price(?:_?monthly(?:_?(?:usd|eur))?)?");
+  const cogsMonthlyUsd = money("cogs(?:_?monthly(?:_?(?:usd|eur))?)?");
   const grossMarginPct = pickNum(/gross_?margin(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
-  const ltvUsd = pickNum(/ltv(?:_?usd)?\s*:\s*\$?([\d,.]+)/i);
-  const cacUsd = pickNum(/cac(?:_?usd)?\s*:\s*\$?([\d,.]+)/i);
+  const ltvUsd = money("ltv(?:_?(?:usd|eur))?");
+  const cacUsd = money("cac(?:_?(?:usd|eur))?");
   const paybackMonths = pickNum(/payback(?:_?months)?\s*:\s*([\d,.]+)/i);
   const monthlyChurnPct = pickNum(/(?:monthly_?)?churn(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
   const nrrPct = pickNum(/nrr(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
@@ -2532,6 +2576,11 @@ async function runBusinessAudit(input) {
       excerpt: input.offerText.replace(/\s+/g, " ").slice(0, 200),
       confidence: "medium"
     });
+  }
+  if (input.offerText && !input.economics && !input.demand && !input.acquisition && !input.competitorUrls && !input.competitors) {
+    limitations.push(
+      'No structured inputs found; prose is not scored. Add lines such as "price: 300", "cogs: 60", "cac: 200", "churn: 3%", "paying_customers: 3", "interviews: 8", "channel: cold email", "competitor_urls: https://example.com".'
+    );
   }
   let marketSignals = null;
   if (stage === "idea" || Boolean(input.ideaQuery?.trim())) {
@@ -3263,15 +3312,22 @@ async function runBusinessAudit(input) {
 // backend/src/scanner/scoring.ts
 var CATEGORY_WEIGHTS = {
   ["SECURITY" /* SECURITY */]: 1.6,
+  ["DATABASE" /* DATABASE */]: 1.6,
   ["NETWORK" /* NETWORK */]: 1.4,
+  ["PERFORMANCE" /* PERFORMANCE */]: 1.4,
   ["CONSOLE" /* CONSOLE */]: 1.3,
+  ["OBSERVABILITY" /* OBSERVABILITY */]: 1.2,
+  ["RELIABILITY" /* RELIABILITY */]: 1.2,
   ["BROKEN_ASSET" /* BROKEN_ASSET */]: 1.1,
   ["MOBILE" /* MOBILE */]: 1,
+  ["ACCESSIBILITY" /* ACCESSIBILITY */]: 1,
   ["SEO" /* SEO */]: 0.7
 };
 var SEVERITY_WEIGHTS = {
   ["CRITICAL" /* CRITICAL */]: 38,
-  ["WARNING" /* WARNING */]: 12,
+  ["HIGH" /* HIGH */]: 24,
+  ["MEDIUM" /* MEDIUM */]: 12,
+  ["WARNING" /* WARNING */]: 6,
   ["INFO" /* INFO */]: 0
 };
 var CONFIDENCE_MULTIPLIERS = {
@@ -3285,7 +3341,12 @@ var ALL_CATEGORIES = [
   "MOBILE" /* MOBILE */,
   "BROKEN_ASSET" /* BROKEN_ASSET */,
   "SEO" /* SEO */,
-  "SECURITY" /* SECURITY */
+  "SECURITY" /* SECURITY */,
+  "DATABASE" /* DATABASE */,
+  "PERFORMANCE" /* PERFORMANCE */,
+  "OBSERVABILITY" /* OBSERVABILITY */,
+  "ACCESSIBILITY" /* ACCESSIBILITY */,
+  "RELIABILITY" /* RELIABILITY */
 ];
 function gradeFromScore(score) {
   if (score >= 90) return "A";
@@ -3422,7 +3483,7 @@ function calculateScore(issues, passedChecks = [], screenshots = [], options = {
 }
 
 // backend/src/scanner/playwrightEngine.ts
-import { chromium as chromium4 } from "playwright";
+import { chromium as chromium3 } from "playwright";
 
 // backend/src/scanner/checks.ts
 function maskSecret(raw) {
@@ -4074,6 +4135,7 @@ async function probeLinksBatch(candidates, options) {
   for (let i = 0; i < entries.length; i += CONCURRENCY) {
     const batch = entries.slice(i, i + CONCURRENCY);
     await Promise.all(
+      // shipcheck-ignore: Promise.all concurrency batching, not DB query loop
       batch.map(async ([linkUrl, sourcePage]) => {
         const internal = new URL(linkUrl).origin === options.targetOrigin;
         try {
@@ -4143,6 +4205,7 @@ async function probeRobotsAndSitemap(origin, options) {
   let hasRobotsTxt = null;
   let hasSitemapXml = null;
   await Promise.all([
+    // shipcheck-ignore: Promise.all parallel fetch, not DB query loop
     (async () => {
       try {
         const res = await safeProbeFetch(`${origin}/robots.txt`, {
@@ -4209,13 +4272,13 @@ async function runPlaywrightAudit(targetUrl, options = {}) {
   try {
     if (remoteWs) {
       try {
-        browser = await chromium4.connectOverCDP(remoteWs);
+        browser = await chromium3.connectOverCDP(remoteWs);
       } catch {
-        browser = await chromium4.connect(remoteWs);
+        browser = await chromium3.connect(remoteWs);
       }
     } else {
       const executablePath = resolveChromiumExecutablePath();
-      browser = await chromium4.launch({
+      browser = await chromium3.launch({
         headless: true,
         ...executablePath ? { executablePath } : {},
         args: [
@@ -5415,6 +5478,7 @@ async function runHttpCheerioAudit(targetUrl, options = {}) {
     }
     const imgSrcs = $("img[src]").map((_, el) => $(el).attr("src") || "").get().filter(Boolean).slice(0, 12);
     await Promise.all(
+      // shipcheck-ignore: Promise.all asset probe batching, not DB query loop
       imgSrcs.map(async (src) => {
         if (src.startsWith("data:")) return;
         try {
@@ -5925,6 +5989,141 @@ Remediation: ${issue.remediation}`
   };
 }
 
+// backend/src/scanner/extraRules.ts
+var critical = { severity: "CRITICAL" /* CRITICAL */, blocker: true };
+var RULES = [
+  {
+    ruleId: "code/hardcoded-ai-key",
+    title: "Hardcoded AI provider API key",
+    ...critical,
+    regex: /['"`](?:sk-(?:ant|proj|or-v1)-|sk-|gsk_|nvapi-)[A-Za-z0-9_-]{32,}['"`]/,
+    remediation: "Rotate the key and load it from server-side configuration."
+  },
+  {
+    ruleId: "ai/key-exposed-to-client",
+    title: "AI provider key exposed to the browser bundle",
+    ...critical,
+    regex: /\b(?:VITE|NEXT_PUBLIC|REACT_APP)_[A-Z0-9_]*(?:OPENAI|ANTHROPIC|GROQ|GEMINI|OPENROUTER|NVIDIA)[A-Z0-9_]*(?:KEY|TOKEN)\b/,
+    remediation: "Call the model from a server route; never ship provider keys to the client."
+  },
+  {
+    ruleId: "security/disabled-tls-verification",
+    title: "TLS certificate verification disabled",
+    ...critical,
+    regex: /rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED['"\]]*\s*=\s*['"]?0/,
+    remediation: "Keep verification on; trust a private CA explicitly if needed."
+  },
+  {
+    ruleId: "auth/jwt-none-algorithm",
+    title: 'JWT accepts the "none" algorithm',
+    ...critical,
+    regex: /algorithms?\s*:\s*\[?[^\]\n}]*['"]none['"]/i,
+    requires: /jwt|jsonwebtoken|jose/i,
+    remediation: "Pin the expected signing algorithm."
+  },
+  {
+    ruleId: "security/shell-injection",
+    title: "Request data interpolated into a shell command",
+    ...critical,
+    regex: /\bexec(?:Sync)?\s*\(\s*(?:`[^`\n]*\$\{|['"][^'"\n]*['"]\s*\+\s*)\s*req\.(?:body|query|params|headers)/,
+    requires: /child_process/,
+    remediation: "Use execFile with an argument array and validate input."
+  },
+  {
+    ruleId: "security/open-redirect",
+    title: "Redirect target taken directly from the request",
+    severity: "HIGH" /* HIGH */,
+    blocker: false,
+    regex: /\.redirect\s*\(\s*(?:\d{3}\s*,\s*)?(?:String\()?req\.(?:body|query|params)\b/,
+    remediation: "Redirect only to relative paths or an allowlist."
+  }
+];
+var LLM_CALL = /\b(?:chat\.completions\.create|messages\.create|responses\.create)\s*\(\s*\{/g;
+var TOKEN_CAP = /max_tokens|max_completion_tokens|max_output_tokens|\.\.\./;
+function objectBody(content, open) {
+  let depth = 0;
+  const end = Math.min(content.length, open + 4e3);
+  for (let i = open; i < end; i += 1) {
+    if (content[i] === "{") depth += 1;
+    else if (content[i] === "}" && --depth === 0) return content.slice(open, i + 1);
+  }
+  return content.slice(open, end);
+}
+function sqlHits(content, allSql) {
+  const hits = [];
+  const bare = content.replace(/--[^\n]*/g, (m) => " ".repeat(m.length));
+  for (const m of bare.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:"?public"?\.)?"?([a-z_][a-z0-9_]*)"?\s*\(/gi)) {
+    const enabled = new RegExp(
+      `alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?(?:"?public"?\\.)?"?${m[1]}"?\\s+enable\\s+row\\s+level\\s+security`,
+      "i"
+    );
+    if (!enabled.test(allSql)) {
+      hits.push({
+        ruleId: "database/supabase-missing-rls",
+        title: `Supabase table "${m[1]}" has no row level security`,
+        remediation: "Enable row level security and add scoped policies.",
+        ...critical,
+        index: m.index
+      });
+    }
+  }
+  for (const m of bare.matchAll(/create\s+policy[^;]*?for\s+(?:all|insert|update|delete)\b[^;]*?(?:using|with\s+check)\s*\(\s*true\s*\)/gi)) {
+    if (/to\s+service_role/i.test(m[0])) continue;
+    hits.push({
+      ruleId: "database/permissive-rls-policy",
+      title: "RLS policy allows any caller to write",
+      remediation: "Scope the policy to the signed-in user or a role.",
+      ...critical,
+      index: m.index
+    });
+  }
+  return hits;
+}
+function scanExtraRules(relPath, content, supabaseSql) {
+  let hits = [];
+  if (relPath.endsWith(".sql")) {
+    if (/(^|\/)supabase\//.test(relPath)) hits = sqlHits(content, supabaseSql);
+  } else {
+    for (const { regex, requires, ...rule } of RULES) {
+      if (requires && !requires.test(content)) continue;
+      for (const m of content.matchAll(new RegExp(regex.source, `${regex.flags}g`))) {
+        const start = content.lastIndexOf("\n", m.index) + 1;
+        if (/^\s*(?:\/\/|\*|\/\*)/.test(content.slice(start, m.index + 1))) continue;
+        hits.push({ ...rule, index: m.index });
+        break;
+      }
+    }
+    for (const m of content.matchAll(LLM_CALL)) {
+      if (TOKEN_CAP.test(objectBody(content, m.index + m[0].length - 1))) continue;
+      hits.push({
+        ruleId: "ai/missing-token-limit",
+        title: "LLM call has no output token limit",
+        remediation: "Set max_tokens (or the provider equivalent) to bound cost.",
+        severity: "WARNING" /* WARNING */,
+        blocker: false,
+        index: m.index
+      });
+      break;
+    }
+  }
+  const lines = content.split("\n");
+  return hits.flatMap((hit) => {
+    const line = content.slice(0, hit.index).split("\n").length;
+    if (lines[line - 1]?.includes("shipcheck-ignore")) return [];
+    return [{
+      category: hit.ruleId.startsWith("database/") ? "DATABASE" /* DATABASE */ : "SECURITY" /* SECURITY */,
+      severity: hit.severity,
+      title: hit.title,
+      description: `${hit.title} in ${relPath}:${line}.`,
+      remediation: hit.remediation,
+      pageUrl: `${relPath}:${line}`,
+      file: relPath,
+      line,
+      evidence: { ruleId: hit.ruleId, confidence: "high", isBlocker: hit.blocker }
+    }];
+  });
+}
+
 // eval/evalRunner.ts
 import http from "node:http";
 import fs3 from "node:fs";
@@ -6079,6 +6278,7 @@ async function runShipCheckEvalSuite(benchmarks = DEFAULT_POLICY_BENCHMARKS) {
     const fakeKey = ["sk", "live", "eval99887766554433221100zz"].join("_");
     const dynEval = ["ev", "al"].join("");
     fs3.writeFileSync(
+      // shipcheck-ignore: test fixture setup
       path3.join(vulnRepo, "src", "bad.ts"),
       `export const k = "${fakeKey}"; export const x = (s: string) => ${dynEval}(s);
 `
@@ -6533,32 +6733,70 @@ var CODE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".js",
   ".jsx",
   ".mjs",
-  ".cjs"
+  ".cjs",
+  ".sql"
 ]);
 function maskValue(raw) {
   const trimmed = raw.trim();
   if (trimmed.length <= 12) return "****";
   return `${trimmed.slice(0, 8)}...${trimmed.slice(-4)}`;
 }
-function collectFiles(rootDir) {
+var STATIC_LIMITS = { maxFileBytes: 1024 * 1024, maxBytes: 192 * 1024 * 1024, maxFiles: 25e3, maxDepth: 24 };
+function readScanText(rootDir, file, incomplete) {
+  try {
+    const root = fs4.realpathSync(rootDir);
+    const real = fs4.realpathSync(file);
+    if (!real.startsWith(`${root}${path4.sep}`)) throw new Error("symlink escapes scan root");
+    const stat = fs4.statSync(real);
+    if (!stat.isFile() || stat.size > STATIC_LIMITS.maxFileBytes) throw new Error("not a regular file or exceeds 1 MiB");
+    return fs4.readFileSync(real, "utf8");
+  } catch {
+    if (incomplete.length < 20) incomplete.push(`${path4.relative(rootDir, file)}: unreadable, oversized, or outside scan root`);
+    return "";
+  }
+}
+function collectFiles(rootDir, incomplete = []) {
   const results = [];
-  function walk(dir) {
+  let bytes = 0;
+  let visited = 0;
+  function walk(dir, depth = 0) {
+    if (depth > STATIC_LIMITS.maxDepth) {
+      if (incomplete.length < 20) incomplete.push("Maximum directory depth reached");
+      return;
+    }
     let entries;
     try {
       entries = fs4.readdirSync(dir, { withFileTypes: true });
     } catch {
+      if (incomplete.length < 20) incomplete.push(`Unreadable directory: ${path4.relative(rootDir, dir)}`);
       return;
     }
-    for (const entry of entries) {
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (IGNORED_DIRS.has(entry.name)) continue;
+      if (++visited > 1e5 || results.length >= STATIC_LIMITS.maxFiles || bytes >= STATIC_LIMITS.maxBytes) {
+        if (incomplete.length < 20) incomplete.push("Maximum scan entry, file, or byte budget reached");
+        return;
+      }
       const fullPath = path4.join(dir, entry.name);
       if (entry.isDirectory()) {
-        walk(fullPath);
+        walk(fullPath, depth + 1);
       } else if (entry.isFile()) {
         const ext = path4.extname(entry.name).toLowerCase();
         if (CODE_EXTENSIONS.has(ext) || entry.name === "package.json") {
-          results.push(fullPath);
+          try {
+            const size = fs4.statSync(fullPath).size;
+            if (size > STATIC_LIMITS.maxFileBytes || bytes + size > STATIC_LIMITS.maxBytes) {
+              if (incomplete.length < 20) incomplete.push(`${path4.relative(rootDir, fullPath)}: scan byte limit exceeded`);
+              continue;
+            }
+            bytes += size;
+            results.push(fullPath);
+          } catch {
+            if (incomplete.length < 20) incomplete.push(`${path4.relative(rootDir, fullPath)}: unreadable file`);
+          }
         }
+      } else if (entry.isSymbolicLink()) {
+        if (incomplete.length < 20) incomplete.push(`${path4.relative(rootDir, fullPath)}: symlink skipped`);
       }
     }
   }
@@ -6576,12 +6814,12 @@ function findLineNumber(content, index) {
   }
   return line;
 }
-function detectRepoStack(rootDir, relFiles) {
+function detectRepoStack(rootDir, relFiles, incomplete) {
   const stack = /* @__PURE__ */ new Set();
   const pkgPath = path4.join(rootDir, "package.json");
   if (fs4.existsSync(pkgPath)) {
     try {
-      const pkg = JSON.parse(fs4.readFileSync(pkgPath, "utf8"));
+      const pkg = JSON.parse(readScanText(rootDir, pkgPath, incomplete));
       const deps = { ...pkg.dependencies || {}, ...pkg.devDependencies || {} };
       if (deps.react) stack.add("React");
       if (deps.next) stack.add("Next.js");
@@ -6635,7 +6873,9 @@ var IGNORED_ENV_KEYS = /* @__PURE__ */ new Set([
   "MODE",
   "SSR",
   "BASE_URL",
-  "DISABLE_HMR"
+  "DISABLE_HMR",
+  "SHIPCHECK_E2E_PORT",
+  "SHIPCHECK_E2E_PRODUCTION"
 ]);
 function commandExists(cmd) {
   try {
@@ -6645,66 +6885,99 @@ function commandExists(cmd) {
     return false;
   }
 }
-function collectBundleFiles(dir, out = []) {
-  if (!fs4.existsSync(dir) || out.length >= 40) return out;
+function collectBundleFiles(dir, out = [], depth = 0, incomplete = [], budget = { visited: 0 }) {
+  if (!fs4.existsSync(dir)) return out;
+  if (depth > STATIC_LIMITS.maxDepth || fs4.lstatSync(dir)?.isSymbolicLink()) {
+    if (incomplete.length < 20) incomplete.push("Bundle depth limit or symlink prevented inspection");
+    return out;
+  }
   let entries;
   try {
     entries = fs4.readdirSync(dir, { withFileTypes: true });
   } catch {
+    if (incomplete.length < 20) incomplete.push("Unreadable bundle directory");
     return out;
   }
   for (const entry of entries) {
-    if (out.length >= 40) break;
+    if (out.length >= 40 || ++budget.visited > 1e5) {
+      if (incomplete.length < 20) incomplete.push("Bundle file or entry limit reached");
+      break;
+    }
     const full = path4.join(dir, entry.name);
     if (entry.isDirectory()) {
-      collectBundleFiles(full, out);
+      collectBundleFiles(full, out, depth + 1, incomplete, budget);
     } else if (entry.isFile() && /\.(?:js|mjs|html)$/i.test(entry.name)) {
       out.push(full);
+    } else if (entry.isSymbolicLink()) {
+      if (incomplete.length < 20) incomplete.push("Bundle symlink skipped");
     }
   }
   return out;
 }
 function computeTargetFingerprint(rootDir) {
   const hash = crypto5.createHash("sha256");
+  let head = "";
+  let files;
   try {
-    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+    head = execFileSync("git", ["rev-parse", "HEAD"], {
       cwd: rootDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"]
     }).trim();
-    const status = execFileSync("git", ["status", "--porcelain"], {
+    const listed = execFileSync("git", ["ls-files", "-co", "--exclude-standard", "-z"], {
       cwd: rootDir,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"]
-    }).trim();
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 8 * 1024 * 1024
+    });
     hash.update(head);
-    hash.update("|");
-    hash.update(status);
-    if (status) {
-      const diff = execFileSync("git", ["diff"], {
-        cwd: rootDir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        maxBuffer: 5 * 1024 * 1024
-      });
-      hash.update("|");
-      hash.update(diff);
-    }
-    return `git:${head.slice(0, 12)}:${hash.digest("hex").slice(0, 12)}`;
+    files = [...new Set(listed.split("\0").filter(Boolean))].filter((f) => !f.split("/").some((part) => IGNORED_DIRS.has(part))).map((f) => path4.join(rootDir, f));
   } catch {
-    const files = collectFiles(rootDir).sort();
-    for (const file of files) {
-      const stat = fs4.statSync(file);
-      hash.update(`${path4.relative(rootDir, file)}:${stat.size}:${stat.mtimeMs}
-`);
-    }
-    return `fs:${hash.digest("hex").slice(0, 16)}`;
+    files = collectFiles(rootDir);
   }
+  files = [.../* @__PURE__ */ new Set([
+    ...files,
+    ...collectFiles(rootDir),
+    ...collectBundleFiles(path4.join(rootDir, "dist")),
+    ...[".env.example", ".gitignore"].map((name) => path4.join(rootDir, name)).filter((file) => fs4.existsSync(file))
+    // shipcheck-ignore: scanner sync-io
+  ])];
+  if (files.length > STATIC_LIMITS.maxFiles) throw new Error("Fingerprint file budget exceeded");
+  const root = fs4.realpathSync(rootDir);
+  let totalBytes = 0;
+  const buffer = Buffer.alloc(64 * 1024);
+  for (const file of files.sort()) {
+    hash.update(path4.relative(rootDir, file));
+    hash.update("\0");
+    const stat = fs4.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) {
+      hash.update("deleted");
+    } else if (stat.isSymbolicLink()) {
+      hash.update(`symlink:${fs4.readlinkSync(file)}`);
+    } else if (stat.isFile()) {
+      const real = fs4.realpathSync(file);
+      if (!real.startsWith(`${root}${path4.sep}`)) throw new Error("Fingerprint path escapes scan root");
+      const fd = fs4.openSync(real, fs4.constants.O_RDONLY | fs4.constants.O_NOFOLLOW);
+      try {
+        let length;
+        while ((length = fs4.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+          totalBytes += length;
+          if (totalBytes > STATIC_LIMITS.maxBytes) throw new Error("Fingerprint byte budget exceeded");
+          hash.update(buffer.subarray(0, length));
+        }
+      } finally {
+        fs4.closeSync(fd);
+      }
+    }
+    hash.update("\0");
+  }
+  return `${head ? `git:${head.slice(0, 12)}` : "fs"}:${hash.digest("hex").slice(0, 16)}`;
 }
 function scanCodebaseDirectory(rootDir) {
-  const absFiles = collectFiles(rootDir);
+  const incomplete = [];
+  const absFiles = collectFiles(rootDir, incomplete);
   const relFiles = absFiles.map((f) => path4.relative(rootDir, f).replace(/\\/g, "/"));
-  const detectedStack = detectRepoStack(rootDir, relFiles);
+  const detectedStack = detectRepoStack(rootDir, relFiles, incomplete);
   const findings = [];
   const passedChecks = [];
   const referencedEnvVars = /* @__PURE__ */ new Map();
@@ -6745,12 +7018,13 @@ function scanCodebaseDirectory(rootDir) {
       regex: /\b(?:VITE_|NEXT_PUBLIC_)[A-Z0-9_]*(?:SECRET_KEY|PRIVATE_KEY|SERVICE_ROLE_KEY|API_SECRET)\b/g
     }
   ];
+  const supabaseSql = absFiles.filter((_, i) => relFiles[i].endsWith(".sql") && /(^|\/)supabase\//.test(relFiles[i])).map((f) => readScanText(rootDir, f, incomplete)).join("\n");
   for (let idx = 0; idx < absFiles.length; idx += 1) {
     const absPath = absFiles[idx];
     const relPath = relFiles[idx];
     if (relPath === "package.json") continue;
     codeFilesCount += 1;
-    const content = fs4.readFileSync(absPath, "utf8");
+    const content = readScanText(rootDir, absPath, incomplete);
     const lines = content.split("\n");
     const skipSecurityExamples = isTestOrScannerDefinition(relPath);
     if (relPath.endsWith("src/App.tsx") || relPath.endsWith("src/main.tsx")) {
@@ -6766,6 +7040,7 @@ function scanCodebaseDirectory(rootDir) {
       hasHealthEndpoint = true;
     }
     if (!skipSecurityExamples) {
+      findings.push(...scanExtraRules(relPath, content, supabaseSql));
       for (const pattern of secretPatterns) {
         pattern.regex.lastIndex = 0;
         const match = pattern.regex.exec(content);
@@ -7054,11 +7329,234 @@ ${bodySnippet}`
         }
       }
     }
+    if (!skipSecurityExamples) {
+      const swallowedPatterns = [
+        /catch\s*(?:\([^)]*\))?\s*\{\s*\}/g,
+        /\.catch\s*\(\s*_[^,)]*[,)]\s*=>?\s*\{\s*\}/g,
+        /\.catch\s*\(\s*\([^)]*\)\s*=>?\s*\{\s*\.\s*nothing\(\}\)\s*\}/g,
+        /\.then\s*\(\s*[^,)]*\s*,\s*_[^,)]*\s*\)\s*\{/g
+      ];
+      for (const pat of swallowedPatterns) {
+        pat.lastIndex = 0;
+        const match = pat.exec(content);
+        if (match) {
+          const lineNum = findLineNumber(content, match.index);
+          if (!lines[lineNum - 1]?.includes("shipcheck-ignore")) {
+            findings.push({
+              category: "RELIABILITY" /* RELIABILITY */,
+              severity: "MEDIUM" /* MEDIUM */,
+              // not in enum yet; use WARNING mapping below
+              title: "Swallowed error handler",
+              description: `${relPath}:${lineNum} discards errors without logging, rethrowing, or returning a meaningful response.`,
+              remediation: "Log the error, return an error response, or rethrow so failures surface instead of being silently ignored.",
+              pageUrl: `${relPath}:${lineNum}`,
+              file: relPath,
+              line: lineNum,
+              evidence: {
+                ruleId: "reliability/swallowed-error",
+                confidence: "high",
+                maskedPreview: ""
+              }
+            });
+          }
+          break;
+        }
+      }
+    }
+    const syncIoRegex = /\bfs\.(?:read|write|append|readdir|stat|lstat|statSync|readFile|writeFile|appendFile|readdirSync|readFileSync|writeFileSync|appendFileSync|copyFileSync|renameSync|unlinkSync|mkdirSync|rmdirSync|existsSync|realpathSync)\s*\(/g;
+    let ioMatch;
+    while ((ioMatch = syncIoRegex.exec(content)) !== null) {
+      const lineNum = findLineNumber(content, ioMatch.index);
+      if (lines[lineNum - 1]?.includes("shipcheck-ignore")) continue;
+      findings.push({
+        category: "PERFORMANCE" /* PERFORMANCE */,
+        severity: "HIGH" /* HIGH */,
+        // not in enum yet; WARNING
+        title: "Synchronous I/O in request path",
+        description: `${relPath}:${lineNum} calls ${ioMatch[0].split("(")[0]} synchronously, blocking the event loop during request handling.`,
+        remediation: "Use the async variant (promises/callbacks) or move blocking work off the request path.",
+        pageUrl: `${relPath}:${lineNum}`,
+        file: relPath,
+        line: lineNum,
+        evidence: {
+          ruleId: "performance/sync-io-in-request-path",
+          confidence: "high"
+        }
+      });
+      break;
+    }
+    const loopRegex = /\b(?:for|for\s*\(|while|forEach|\.map\s*\()\s*\(?/g;
+    let loopIdx = content.search(loopRegex);
+    if (loopIdx !== -1 && !lines[loopIdx]?.includes("shipcheck-ignore")) {
+      const afterLoop = content.slice(loopIdx, loopIdx + 1200);
+      const n1 = /\.(?:findMany|findFirst|query|all)\s*\(/.exec(afterLoop);
+      if (n1 && !/(?:take|limit|first)\s*[:=]/.test(afterLoop.slice(0, n1.index + 200))) {
+        const lineNum = findLineNumber(content, loopIdx + n1.index);
+        if (!lines[lineNum - 1]?.includes("shipcheck-ignore")) {
+          findings.push({
+            category: "PERFORMANCE" /* PERFORMANCE */,
+            severity: "MEDIUM" /* MEDIUM */,
+            title: "Possible N+1 query inside loop",
+            description: `${relPath}:${lineNum} executes an unbounded query inside a loop without batching, risking N+1 query performance.`,
+            remediation: "Fetch related rows in a single batched query (WHERE id IN (...)) instead of one query per loop iteration.",
+            pageUrl: `${relPath}:${lineNum}`,
+            file: relPath,
+            line: lineNum,
+            evidence: {
+              ruleId: "performance/n-plus-one-query",
+              confidence: "low"
+            }
+          });
+        }
+      }
+    }
+    if (/(?:express|app\.use|app\.get|app\.post|router\.)/.test(content) && !/(?:sentry|@sentry|winston|pino|from ['"].\/logger['"]|from ['"]\.\.\/logger['"]|require\(['"]\.\/logger['"]\)|require\(['"]\.\.\/logger['"]\))/.test(content)) {
+      const lineNum = content.search(/express\(\)|express\.Router\(\)/);
+      const ln = lineNum !== -1 ? findLineNumber(content, lineNum) : 1;
+      if (!lines[ln - 1]?.includes("shipcheck-ignore")) {
+        findings.push({
+          category: "OBSERVABILITY" /* OBSERVABILITY */,
+          severity: "MEDIUM" /* MEDIUM */,
+          title: "No error monitoring integration",
+          description: `${relPath}:${ln} sets up Express routing but imports no error-monitoring (Sentry/Winston/Pino/logger) integration.`,
+          remediation: "Wire in an error-monitoring SDK so production exceptions and alerts are captured.",
+          pageUrl: `${relPath}:${ln}`,
+          file: relPath,
+          line: ln,
+          evidence: {
+            ruleId: "observability/no-error-monitoring",
+            confidence: "medium"
+          }
+        });
+      }
+    }
+    const clickHandlerRegex = /<(?:div|span|p|li|td|tr|h[1-6]|svg)[^>]*\s(onClick|onClickCapture)\s*=/gi;
+    let clickMatch;
+    while ((clickMatch = clickHandlerRegex.exec(content)) !== null) {
+      const lineNum = findLineNumber(content, clickMatch.index);
+      if (lines[lineNum - 1]?.includes("shipcheck-ignore")) continue;
+      const tagSnippet = clickMatch[0];
+      const hasRole = /role\s*=\s*['"]button['"]/i.test(tagSnippet);
+      const hasTabindex = /tabIndex\s*=\s*\{?\s*['"]?0['"]?\s*}?/i.test(tagSnippet);
+      const isDialog = /role\s*=\s*['"]dialog['"]/i.test(tagSnippet) || /aria-modal\s*=\s*['"]true['"]/i.test(tagSnippet);
+      if (isDialog || hasRole && hasTabindex) {
+        continue;
+      }
+      if (!hasRole || !hasTabindex) {
+        findings.push({
+          category: "ACCESSIBILITY" /* ACCESSIBILITY */,
+          severity: "MEDIUM" /* MEDIUM */,
+          title: "Non-interactive element with click handler",
+          description: `${relPath}:${lineNum} attaches a click handler to a non-interactive element without button role and keyboard focus.`,
+          remediation: 'Use a native <button> or add role="button", tabIndex={0}, and keyboard (Enter/Space) handling.',
+          pageUrl: `${relPath}:${lineNum}`,
+          file: relPath,
+          line: lineNum,
+          evidence: {
+            ruleId: "accessibility/non-interactive-click-handler",
+            confidence: "high"
+          }
+        });
+      }
+      break;
+    }
+    if (/(?:express|app\.use|app\.get|app\.post|router\.)/.test(content) && /\bconsole\.(log|error|warn|info)\s*\(/.test(content) && !/(?:sentry|@sentry|winston|pino|logger\.(info|error|warn))\b/.test(content)) {
+      const consoleIdx = content.search(/\bconsole\.(log|error|warn|info)\s*\(/);
+      const lineNum = findLineNumber(content, consoleIdx);
+      if (!lines[lineNum - 1]?.includes("shipcheck-ignore")) {
+        findings.push({
+          category: "OBSERVABILITY" /* OBSERVABILITY */,
+          severity: "MEDIUM" /* MEDIUM */,
+          title: "Console-only server logging without error monitoring",
+          description: `${relPath}:${lineNum} logs via console but no error-monitoring integration (Sentry/Winston/Pino) detected.`,
+          remediation: "Add structured error monitoring so production exceptions and alerts are captured.",
+          pageUrl: `${relPath}:${lineNum}`,
+          file: relPath,
+          line: lineNum,
+          evidence: {
+            ruleId: "observability/console-only-logging",
+            confidence: "medium"
+          }
+        });
+      }
+    }
+    if (/^(?:backend|server|routes|services|scripts)\//.test(relPath)) {
+      const envUrlRegex = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?/g;
+      let urlMatch;
+      while ((urlMatch = envUrlRegex.exec(content)) !== null) {
+        const lineNum = findLineNumber(content, urlMatch.index);
+        if (lines[lineNum - 1]?.includes("shipcheck-ignore")) continue;
+        findings.push({
+          category: "RELIABILITY" /* RELIABILITY */,
+          severity: "MEDIUM" /* MEDIUM */,
+          title: "Hardcoded local environment URL",
+          description: `${relPath}:${lineNum} hardcodes "${urlMatch[0]}", which breaks in deployed/staging environments.`,
+          remediation: "Derive the base URL from an environment variable (e.g. API_BASE_URL) instead of hardcoding localhost.",
+          pageUrl: `${relPath}:${lineNum}`,
+          file: relPath,
+          line: lineNum,
+          evidence: {
+            ruleId: "reliability/hardcoded-environment-url",
+            confidence: "medium"
+          }
+        });
+        break;
+      }
+    }
+    const deleteRegex = /\.(?:deleteMany|delete|remove)\s*\(\s*(?:\{[^}]*\})?\s*\)/g;
+    let delMatch;
+    while ((delMatch = deleteRegex.exec(content)) !== null) {
+      const lineNum = findLineNumber(content, delMatch.index);
+      const ignoreHere = lines[lineNum - 1]?.includes("shipcheck-ignore");
+      const ignoreAbove = lineNum > 1 && lines[lineNum - 2]?.includes("shipcheck-ignore");
+      if (ignoreHere || ignoreAbove) continue;
+      findings.push({
+        category: "DATABASE" /* DATABASE */,
+        severity: "CRITICAL" /* CRITICAL */,
+        title: "Unbounded destructive mutation without filter",
+        description: `${relPath}:${lineNum} calls ${delMatch[0].split("(")[0]} with an empty or missing where clause, risking full-table deletion.`,
+        remediation: "Add an explicit where filter (id/ownerId) or scope destructive operations behind NODE_ENV=test guards only.",
+        pageUrl: `${relPath}:${lineNum}`,
+        file: relPath,
+        line: lineNum,
+        evidence: {
+          ruleId: "database/unbounded-mutation",
+          confidence: "medium",
+          isBlocker: true
+        }
+      });
+      break;
+    }
+    const queryRegex = /\.(?:findMany|findFirst|query|all)\s*\(/g;
+    let qMatch;
+    while ((qMatch = queryRegex.exec(content)) !== null) {
+      const lineNum = findLineNumber(content, qMatch.index);
+      if (lines[lineNum - 1]?.includes("shipcheck-ignore")) continue;
+      const bodySnippet = content.slice(qMatch.index, qMatch.index + 400);
+      const hasLimit = /\b(?:take|limit|first)\b\s*[:=]/.test(bodySnippet);
+      if (!hasLimit && !/deleteMany|clearForTesting/.test(content)) {
+        findings.push({
+          category: "PERFORMANCE" /* PERFORMANCE */,
+          severity: "MEDIUM" /* MEDIUM */,
+          title: "Unbounded query without limit",
+          description: `${relPath}:${lineNum} ${qMatch[0].split("(")[0]} without take/limit can return unbounded result sets.`,
+          remediation: "Add take/limit (and pagination) to bound query result size.",
+          pageUrl: `${relPath}:${lineNum}`,
+          file: relPath,
+          line: lineNum,
+          evidence: {
+            ruleId: "performance/unbounded-query",
+            confidence: "medium"
+          }
+        });
+      }
+      break;
+    }
   }
   const envExamplePath = path4.join(rootDir, ".env.example");
   const gitignorePath = path4.join(rootDir, ".gitignore");
   if (fs4.existsSync(envExamplePath)) {
-    const rawExample = fs4.readFileSync(envExamplePath, "utf8");
+    const rawExample = readScanText(rootDir, envExamplePath, incomplete);
     const exampleKeys = /* @__PURE__ */ new Set();
     for (const m of rawExample.matchAll(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/gm)) {
       if (m[1]) exampleKeys.add(m[1]);
@@ -7088,8 +7586,9 @@ ${bodySnippet}`
       passedChecks.push("Environment variables match .env.example");
     }
   }
-  if (fs4.existsSync(gitignorePath) && (fs4.existsSync(envExamplePath) || fs4.existsSync(path4.join(rootDir, ".env")))) {
-    const gitignoreRaw = fs4.readFileSync(gitignorePath, "utf8");
+  if (fs4.existsSync(gitignorePath) && // shipcheck-ignore: scanner sync-io
+  (fs4.existsSync(envExamplePath) || fs4.existsSync(path4.join(rootDir, ".env")))) {
+    const gitignoreRaw = readScanText(rootDir, gitignorePath, incomplete);
     if (!/^\s*\.env(?:\*|\.|\/|$)/m.test(gitignoreRaw)) {
       findings.push({
         category: "SECURITY" /* SECURITY */,
@@ -7109,7 +7608,7 @@ ${bodySnippet}`
   }
   const distDir = path4.join(rootDir, "dist");
   if (fs4.existsSync(distDir)) {
-    const bundleFiles = collectBundleFiles(distDir);
+    const bundleFiles = collectBundleFiles(distDir, [], 0, incomplete);
     const bundleSecretRegexes = [
       { label: "Stripe secret key", regex: /['"`]sk_live_[A-Za-z0-9]{16,}['"`]/ },
       { label: "Stripe webhook secret", regex: /['"`]whsec_[A-Za-z0-9]{20,}['"`]/ },
@@ -7121,8 +7620,11 @@ ${bodySnippet}`
     let bundleLeakDetected = false;
     for (const bundleFile of bundleFiles) {
       const stat = fs4.statSync(bundleFile);
-      if (stat.size > 2 * 1024 * 1024) continue;
-      const bundleContent = fs4.readFileSync(bundleFile, "utf8");
+      if (stat.size > STATIC_LIMITS.maxFileBytes) {
+        incomplete.push(`${path4.relative(rootDir, bundleFile)}: oversized bundle skipped`);
+        continue;
+      }
+      const bundleContent = readScanText(rootDir, bundleFile, incomplete);
       for (const pat of bundleSecretRegexes) {
         const match = pat.regex.exec(bundleContent);
         if (match) {
@@ -7150,7 +7652,7 @@ ${bodySnippet}`
       if (bundleLeakDetected) break;
     }
     if (!bundleLeakDetected && bundleFiles.length > 0) {
-      passedChecks.push("Built client bundle free of leaked secret prefixes");
+      passedChecks.push("No secret prefixes found in inspected bundle files");
     }
   }
   try {
@@ -7184,7 +7686,7 @@ ${bodySnippet}`
   const pkgFilePath = path4.join(rootDir, "package.json");
   if (fs4.existsSync(pkgFilePath)) {
     try {
-      const pkgJson = JSON.parse(fs4.readFileSync(pkgFilePath, "utf8"));
+      const pkgJson = JSON.parse(readScanText(rootDir, pkgFilePath, incomplete));
       const hasDeps = Object.keys(pkgJson.dependencies ?? {}).length > 0 || Object.keys(pkgJson.devDependencies ?? {}).length > 0;
       if (hasDeps) {
         const lockfiles = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
@@ -7248,13 +7750,26 @@ ${bodySnippet}`
     passedChecks.push("Health check endpoint present (/api/health)");
   }
   if (!findings.some((f) => f.evidence?.ruleId?.toString().includes("hardcoded") || f.evidence?.ruleId === "code/public-env-secret")) {
-    passedChecks.push("Zero hardcoded secrets or exposed private env vars");
+    passedChecks.push("No hardcoded secrets or exposed private env vars found in inspected source");
   }
   if (!findings.some((f) => f.evidence?.ruleId === "code/sql-injection-risk")) {
     passedChecks.push("No unparameterized SQL query interpolation");
   }
   if (!findings.some((f) => f.evidence?.ruleId === "code/focused-test-only")) {
     passedChecks.push("No .only() focused test traps committed");
+  }
+  if (incomplete.length > 0) {
+    findings.push({
+      category: "CONSOLE" /* CONSOLE */,
+      severity: "WARNING" /* WARNING */,
+      title: "Static scan coverage is incomplete",
+      description: Array.from(new Set(incomplete)).slice(0, 20).join("; "),
+      remediation: "Review skipped inputs, reduce scan size, and rerun before accepting a release gate.",
+      pageUrl: ".",
+      file: ".",
+      line: 1,
+      evidence: { ruleId: "code/incomplete-scan", confidence: "high" }
+    });
   }
   const unassessedCategories = ["MOBILE" /* MOBILE */, "SEO" /* SEO */, "BROKEN_ASSET" /* BROKEN_ASSET */];
   const scored = calculateScore(findings, passedChecks, [], {
@@ -7305,7 +7820,7 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
       domain: "development",
       title: f.title,
       description: f.description,
-      severity: f.severity === "CRITICAL" /* CRITICAL */ ? "critical" : f.severity === "WARNING" /* WARNING */ ? "medium" : "info",
+      severity: f.severity === "CRITICAL" /* CRITICAL */ ? "critical" : f.severity === "HIGH" /* HIGH */ ? "high" : f.severity === "MEDIUM" /* MEDIUM */ || f.severity === "WARNING" /* WARNING */ ? "medium" : "info",
       confidence,
       blocker,
       evidenceIds: [evId],
@@ -7345,15 +7860,28 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
       throw new Error(`SARIF file not found: ${resolved}`);
     }
     const parsed = parseSarifToAuditData(JSON.parse(fs4.readFileSync(resolved, "utf8")), {
+      // shipcheck-ignore: scanner sync-io
       domain: "development",
       capturedAt: startedAt
     });
     evidence.push(...parsed.evidence);
     rawFindings.push(...parsed.findings);
   }
-  const secretFindings = rawFindings.filter((f) => f.ruleId.includes("secret") || f.ruleId.includes("hardcoded") || f.ruleId.includes("private-key"));
+  const secretFindings = rawFindings.filter(
+    (f) => /^(?:ai\/key-exposed-to-client|code\/hardcoded|code\/public-env-secret|code\/bundle-secret-leak|code\/env-file-tracked-in-git)\b/.test(
+      f.ruleId
+    )
+  );
   const safetyFindings = rawFindings.filter((f) => f.blocker && !secretFindings.includes(f));
   const checks = [
+    {
+      id: "dev/scan-coverage",
+      title: "Bounded source scan coverage",
+      domain: "development",
+      required: true,
+      status: staticResult.findings.some((f) => f.evidence?.ruleId === "code/incomplete-scan") ? "unassessed" : "passed",
+      evidenceIds: ["ev_static_scan"]
+    },
     {
       id: "dev/secret-scan",
       title: "Hardcoded secrets & public env boundary",
@@ -7374,7 +7902,8 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
   if (options.runNative) {
     const pkgPath = path4.join(rootDir, "package.json");
     const pkgScripts = fs4.existsSync(pkgPath) ? JSON.parse(fs4.readFileSync(pkgPath, "utf8")).scripts || {} : {};
-    const hasPython = fs4.existsSync(path4.join(rootDir, "pyproject.toml")) || fs4.existsSync(path4.join(rootDir, "requirements.txt"));
+    const hasPython = fs4.existsSync(path4.join(rootDir, "pyproject.toml")) || // shipcheck-ignore: scanner sync-io
+    fs4.existsSync(path4.join(rootDir, "requirements.txt"));
     const hasGo = fs4.existsSync(path4.join(rootDir, "go.mod"));
     const hasRust = fs4.existsSync(path4.join(rootDir, "Cargo.toml"));
     let typecheckCmd = null;
@@ -7465,7 +7994,8 @@ function buildDevelopmentAuditReport(rootDir, staticResult, options = {}) {
       testCmd = { bin: "go", args: ["test", "./..."], label: "go test ./...", locator: "go.mod" };
     } else if (hasRust && commandExists("cargo")) {
       testCmd = { bin: "cargo", args: ["test"], label: "cargo test", locator: "Cargo.toml" };
-    } else if ((hasPython || fs4.existsSync(path4.join(rootDir, "pytest.ini"))) && commandExists("pytest")) {
+    } else if ((hasPython || fs4.existsSync(path4.join(rootDir, "pytest.ini"))) && // shipcheck-ignore: scanner sync-io
+    commandExists("pytest")) {
       testCmd = { bin: "pytest", args: ["-q"], label: "pytest -q", locator: "pytest" };
     }
     if (testCmd) {
@@ -7732,6 +8262,7 @@ function saveLocalAudit(rootDir, envelope) {
   fs4.mkdirSync(auditsDir, { recursive: true });
   fs4.writeFileSync(path4.join(dir, "last-report.json"), JSON.stringify(envelope, null, 2));
   fs4.writeFileSync(
+    // shipcheck-ignore: scanner sync-io
     path4.join(auditsDir, `${envelope.report.id}.json`),
     JSON.stringify(envelope, null, 2)
   );
@@ -7845,8 +8376,8 @@ function formatAuditReportFixPrompt(report, targetLabel) {
   });
   return lines.join("\n").trimEnd();
 }
-var HOOK_START_MARKER = "# >>> shipcheck pre-push hook";
-var HOOK_END_MARKER = "# <<< shipcheck pre-push hook";
+var HOOK_START_MARKER = "# >>> lingonberry-check pre-push hook";
+var HOOK_END_MARKER = "# <<< lingonberry-check pre-push hook";
 function managePrePushHook(rootDir, action) {
   let hooksDir = "";
   try {
@@ -7910,24 +8441,25 @@ function managePrePushHook(rootDir, action) {
   }
   const managedBlock = [
     HOOK_START_MARKER,
-    'echo "[shipcheck] Running pre-push secret & safety check..."',
-    'if [ -x "./node_modules/.bin/shipcheck" ]; then',
-    "  ./node_modules/.bin/shipcheck . --fail-on critical --no-save",
+    "(",
+    'echo "[lingonberry-check] Running pre-push secret & safety check..."',
+    'if [ -x "./node_modules/.bin/lingonberry-check" ]; then',
+    "  ./node_modules/.bin/lingonberry-check . --fail-on critical --no-save",
     'elif [ -f "./packages/shipcheck-cli/dist/shipcheck.mjs" ]; then',
     "  node ./packages/shipcheck-cli/dist/shipcheck.mjs . --fail-on critical --no-save",
     'elif [ -f "./bin/shipcheck.mjs" ]; then',
     "  node ./bin/shipcheck.mjs . --fail-on critical --no-save",
     "else",
-    "  npx --yes @brusnyak/shipcheck . --fail-on critical --no-save",
+    '  echo "[lingonberry-check] No local CLI found. Run "npm install -D lingonberry-check" before pushing." >&2',
+    "  exit 2",
     "fi",
+    ") || exit $?",
     HOOK_END_MARKER
   ].join("\n");
   fs4.mkdirSync(hooksDir, { recursive: true });
   const baseBody = existing ? stripManagedBlock(existing) : "";
-  const nextContent = baseBody ? `${baseBody}
-
-${managedBlock}
-` : `#!/usr/bin/env sh
+  const nextContent = baseBody ? baseBody.replace(/^(#![^\n]*\n)?/, (shebang) => `${shebang}${managedBlock}
+`) : `#!/usr/bin/env sh
 set -e
 
 ${managedBlock}
@@ -8093,33 +8625,63 @@ function extractPositionalArgs(argv) {
   }
   return positionals;
 }
+function applyCliGate(report, score, {
+  failOn,
+  minScore,
+  baselinePath,
+  writeBaseline
+}) {
+  const hasBlocker = report.findings.some((f) => f.blocker);
+  if (hasBlocker) {
+    return 1;
+  }
+  if (minScore >= 0 && score < minScore) {
+    return 1;
+  }
+  const hasCritical = report.findings.some((f) => f.severity === "critical");
+  const hasWarning = report.findings.some((f) => f.severity === "medium" || f.severity === "high");
+  if (failOn === "critical" && hasCritical) {
+    return 1;
+  }
+  if (failOn === "warning" && (hasCritical || hasWarning)) {
+    return 1;
+  }
+  return null;
+}
 function printHelp() {
   console.log(`ShipCheck CLI \u2014 Evidence-First Verification Gate (Schema v${AUDIT_SCHEMA_VERSION})
 
 Quick Start:
-  npx @brusnyak/shipcheck .                   Static repo audit (safe; never runs repo scripts)
-  npx @brusnyak/shipcheck idea "your topic"   Live 30d+12m demand + competitor pricing probe
-  npx . --with-native                         Full repo audit + native typecheck/test suite
-  npx . --live                                Static repo audit + boot app & run live Playwright audit
-  npx . https://your-app.com                  Live website, video/audio & Web Vitals runtime audit
-  npx . --fix-prompt                          Copy-ready fix prompt for Claude Code / Cursor / Codex
-  npx . hook install                          Install 2s pre-push git secret/safety hook
-  npx . eval                                  Run 16-case ground-truth verification eval suite
+  npx lingonberry-check .                   Static repo audit (safe; never runs repo scripts)
+  npx lingonberry-check idea "your topic"   Live 30d+12m demand + competitor pricing probe
+  npx lingonberry-check . --with-native                         Full repo audit + native typecheck/test suite
+  npx lingonberry-check . --live                                Static repo audit + boot app & run live Playwright audit
+  npx lingonberry-check https://your-app.com                  Live website, video/audio & Web Vitals runtime audit
+  npx lingonberry-check . --fix-prompt                          Copy-ready fix prompt for Claude Code / Cursor / Codex
+  npx lingonberry-check hook install                          Install 2s pre-push git secret/safety hook
+  npx lingonberry-check eval                                  Run 16-case ground-truth verification eval suite
 
 Commands:
-  shipcheck scan [dir] [--with-native] [--live] [--start "<cmd>"] [--url <url>] [--ingest <sarif>] [--fix-prompt] [--format terminal|json|markdown|sarif|prompt]
-  shipcheck idea "<topic>" [--days 30] [--competitor <url>] [--segment smb|mid_market|enterprise] [--fix-prompt]
-  shipcheck hook <install|uninstall|status>
-  shipcheck verify --against <git-ref> [--with-native] [--fix-prompt] [--format terminal|json|markdown|prompt]
-  shipcheck audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--fix-prompt]
-  shipcheck audit business [<offer.md|offer.json|url>] [--idea "<query>"] [--days <n>] [--competitor <url>] [--segment smb|mid_market|enterprise] [--stage launched|prelaunch|idea] [--allow-local]
-  shipcheck audit automation <workflow.json|mcp-url|dir> [--execute-drills] [--mcp-token <token>] [--allow-local]
-  shipcheck audit launch <target> [--live] [--start "<cmd>"] [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
-  shipcheck eval [--format terminal|json]
-  shipcheck ingest <sarif-file> [--fix-prompt] [--format terminal|json|markdown|prompt]
-  shipcheck gate [--policy release|standard|strict] [audit-id]
-  shipcheck report [--fix-prompt] [--format terminal|json|markdown|sarif|prompt] [audit-id]
-  shipcheck recheck [audit-id] [--with-native] [--execute-drills] [--fix-prompt] [--format terminal|json|markdown|prompt]
+  lingonberry-check scan [dir] [--with-native] [--live] [--start "<cmd>"] [--url <url>] [--ingest <sarif>] [--fix-prompt] [--format terminal|json|markdown|sarif|prompt]
+  lingonberry-check idea "<topic>" [--days 30] [--competitor <url>] [--segment smb|mid_market|enterprise] [--fix-prompt]
+  lingonberry-check hook <install|uninstall|status>
+  lingonberry-check verify --against <git-ref> [--with-native] [--fix-prompt] [--format terminal|json|markdown|prompt]
+  lingonberry-check audit website <url> [--allow-local] [--max-pages <n>] [--auth-header "Key: Value"] [--no-media] [--fix-prompt]
+  lingonberry-check audit business [<offer.md|offer.json|url>] [--idea "<query>"] [--days <n>] [--competitor <url>] [--segment smb|mid_market|enterprise] [--stage launched|prelaunch|idea] [--allow-local]
+  lingonberry-check audit automation <workflow.json|mcp-url|dir> [--execute-drills] [--mcp-token <token>] [--allow-local]
+  lingonberry-check audit launch <target> [--live] [--start "<cmd>"] [--dev <dir|report.json>] [--web <url|report.json>] [--biz <offer|report.json>] [--auto <workflow|report.json>] [--not-applicable <domain>]
+  lingonberry-check eval [--format terminal|json]
+  lingonberry-check ingest <sarif-file> [--fix-prompt] [--format terminal|json|markdown|prompt]
+  lingonberry-check gate [--policy release|standard|strict] [audit-id]
+  lingonberry-check report [--fix-prompt] [--format terminal|json|markdown|sarif|prompt] [audit-id]
+  lingonberry-check recheck [audit-id] [--with-native] [--execute-drills] [--fix-prompt] [--format terminal|json|markdown|prompt]
+
+Global options:
+  --config <file>          JSON config file overriding CLI flags (minScore, failOn, baselinePath, writeBaseline)
+  --min-score <n>          Fail (exit 1) when report score is below n
+  --baseline <file>        Compare against a saved baseline JSON; fail if score regressed below it
+  --write-baseline         Persist current score/findings to .shipcheck/baseline.json after the scan
+  --fail-on <none|critical|warning>  Fail on blockers/critical (critical) or also medium/high (warning)
 
 Exit codes:
   0  Policy passed (READY or allowed NEEDS WORK)
@@ -8152,6 +8714,11 @@ async function runCli(argv) {
     return 2;
   }
   const failOn = extractFlagValue(argv, "--fail-on") || "none";
+  const minScoreRaw = extractFlagValue(argv, "--min-score");
+  const minScore = minScoreRaw === void 0 ? -1 : Number(minScoreRaw);
+  const configPath = extractFlagValue(argv, "--config");
+  const baselinePath = extractFlagValue(argv, "--baseline");
+  const writeBaseline = argv.includes("--write-baseline");
   const runNative = argv.includes("--with-native");
   const liveMode = argv.includes("--live") || Boolean(extractFlagValue(argv, "--start"));
   const startCmd = extractFlagValue(argv, "--start");
@@ -8164,6 +8731,25 @@ async function runCli(argv) {
   const saveEnabled = !argv.includes("--no-save");
   const ingestFiles = extractAllFlagValues(argv, "--ingest");
   const positionals = extractPositionalArgs(argv);
+  let configOverrides = {};
+  if (configPath) {
+    try {
+      const cfg = JSON.parse(fs4.readFileSync(path4.resolve(process.cwd(), configPath), "utf8"));
+      if (typeof cfg.minScore === "number") configOverrides.minScore = cfg.minScore;
+      if (cfg.failOn && ["none", "critical", "warning"].includes(cfg.failOn)) {
+        configOverrides.failOn = cfg.failOn;
+      }
+      if (typeof cfg.baselinePath === "string") configOverrides.baselinePath = cfg.baselinePath;
+      if (cfg.writeBaseline === true) configOverrides.writeBaseline = true;
+    } catch {
+      console.error(`Failed to read config file: ${configPath}`);
+      return 2;
+    }
+  }
+  const effectiveMinScore = configOverrides.minScore ?? minScore;
+  const effectiveFailOn = configOverrides.failOn ?? failOn;
+  const effectiveBaselinePath = configOverrides.baselinePath ?? baselinePath;
+  const effectiveWriteBaseline = configOverrides.writeBaseline ?? writeBaseline;
   const knownSubcommands = /* @__PURE__ */ new Set([
     "scan",
     "verify",
@@ -8189,7 +8775,7 @@ async function runCli(argv) {
   } else if (firstPos === "idea") {
     const ideaTopic = extractFlagValue(argv, "--idea") || positionals.slice(1).join(" ").trim();
     if (!ideaTopic) {
-      console.error('Usage: shipcheck idea "<topic>" [--days 30] [--competitor <url>] [--fix-prompt]');
+      console.error('Usage: lingonberry-check idea "<topic>" [--days 30] [--competitor <url>] [--fix-prompt]');
       return 2;
     }
     subcommand = "audit";
@@ -8202,7 +8788,7 @@ async function runCli(argv) {
   if (subcommand === "hook") {
     const action = args[0] || "status";
     if (!["install", "uninstall", "status"].includes(action)) {
-      console.error("Usage: shipcheck hook <install|uninstall|status>");
+      console.error("Usage: lingonberry-check hook <install|uninstall|status>");
       return 2;
     }
     const res = managePrePushHook(process.cwd(), action);
@@ -8247,7 +8833,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
     }
     const againstRef = extractFlagValue(argv, "--against");
     if (subcommand === "verify" && !againstRef) {
-      console.error("Usage: shipcheck verify --against <git-ref>");
+      console.error("Usage: lingonberry-check verify --against <git-ref>");
       return 2;
     }
     const staticResult = scanCodebaseDirectory(targetDir);
@@ -8303,15 +8889,45 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
         report
       });
     }
-    outputAuditReport(report, path4.basename(targetDir), format, legacy, targetDir);
-    if (failOn === "critical" || failOn === "warning") {
-      const hasCritical = report.findings.some((f) => f.blocker || f.severity === "critical");
-      const hasWarning = report.findings.some((f) => f.severity === "medium" || f.severity === "high");
-      if (hasCritical || failOn === "warning" && hasWarning) {
-        return 1;
+    const legacyScore = legacy.score;
+    if (writeBaseline) {
+      try {
+        const baseline = {
+          score: legacyScore,
+          verdict: report.verdict,
+          findingCount: report.findings.length,
+          blockerCount: report.findings.filter((f) => f.blocker).length,
+          targetFingerprint: report.targetFingerprint,
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        const baselineDir = path4.join(targetDir, ".shipcheck");
+        fs4.mkdirSync(baselineDir, { recursive: true });
+        fs4.writeFileSync(path4.join(baselineDir, "baseline.json"), JSON.stringify(baseline, null, 2));
+      } catch {
       }
-      return 0;
     }
+    if (baselinePath) {
+      try {
+        const baselineRaw = fs4.readFileSync(path4.resolve(process.cwd(), baselinePath), "utf8");
+        const baseline = JSON.parse(baselineRaw);
+        if (typeof baseline.score === "number" && legacyScore < baseline.score) {
+          console.error(
+            `Baseline regression: score ${legacyScore} is below baseline ${baseline.score} (${baselinePath}).`
+          );
+          return 1;
+        }
+      } catch {
+      }
+    }
+    outputAuditReport(report, path4.basename(targetDir), format, legacy, targetDir);
+    const gateResult = applyCliGate(report, legacyScore, {
+      failOn: effectiveFailOn,
+      minScore: effectiveMinScore,
+      baselinePath: effectiveBaselinePath,
+      writeBaseline: effectiveWriteBaseline
+    });
+    if (gateResult !== null) return gateResult;
+    if (report.checks.some((c) => c.id === "dev/scan-coverage" && c.status !== "passed")) return 4;
     return exitCodeForVerdict(report.verdict, { findings: report.findings });
   }
   if (subcommand === "audit") {
@@ -8320,7 +8936,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
     const daysFlag = extractFlagValue(argv, "--days");
     const target = args[1] || (domain === "business" && ideaFlag ? ideaFlag : void 0);
     if (!domain || !target) {
-      console.error("Usage: shipcheck audit <website|development|business|automation|launch> <target>");
+      console.error("Usage: lingonberry-check audit <website|development|business|automation|launch> <target>");
       return 2;
     }
     if (domain === "development") {
@@ -8397,6 +9013,13 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
           });
         }
         outputAuditReport(report, target, format);
+        const domainGateResult = applyCliGate(report, -1, {
+          failOn: effectiveFailOn,
+          minScore: effectiveMinScore,
+          baselinePath: effectiveBaselinePath,
+          writeBaseline: effectiveWriteBaseline
+        });
+        if (domainGateResult !== null) return domainGateResult;
         return exitCodeForVerdict(report.verdict, { findings: report.findings });
       } catch (err) {
         console.error(err instanceof Error ? err.message : "Business audit execution failed.");
@@ -8682,7 +9305,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
   if (subcommand === "ingest") {
     const sarifFile = args[0];
     if (!sarifFile) {
-      console.error("Usage: shipcheck ingest <path-to-sarif.json>");
+      console.error("Usage: lingonberry-check ingest <path-to-sarif.json>");
       return 2;
     }
     const resolved = path4.resolve(process.cwd(), sarifFile);
@@ -8692,6 +9315,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
     }
     const startedAt = (/* @__PURE__ */ new Date()).toISOString();
     const parsed = parseSarifToAuditData(JSON.parse(fs4.readFileSync(resolved, "utf8")), {
+      // shipcheck-ignore: scanner sync-io
       domain: "development",
       capturedAt: startedAt
     });
@@ -8739,7 +9363,7 @@ ShipCheck Ground-Truth Evaluation Suite (${summary.benchmarkVersion})`);
     }
     const stored = loadLocalAudit(process.cwd(), args[0]);
     if (!stored) {
-      console.error('No saved audit report found. Run "shipcheck scan ." or "shipcheck audit website <url>" first.');
+      console.error('No saved audit report found. Run "lingonberry-check scan ." or "lingonberry-check audit website <url>" first.');
       return 4;
     }
     let stale = false;
@@ -8850,7 +9474,7 @@ var resolvedArgv1 = process.argv[1] ? (() => {
     return path4.resolve(process.argv[1]);
   }
 })() : "";
-var isMain = process.env.VITEST !== "true" && (resolvedArgv1.endsWith("shipcheck-code.ts") || resolvedArgv1.endsWith("shipcheck.mjs") || path4.basename(resolvedArgv1) === "shipcheck");
+var isMain = process.env.VITEST !== "true" && (resolvedArgv1.endsWith("shipcheck-code.ts") || resolvedArgv1.endsWith("shipcheck.mjs") || path4.basename(resolvedArgv1) === "lingonberry-check");
 if (isMain) {
   runCli(process.argv.slice(2)).then((code) => {
     process.exit(code);

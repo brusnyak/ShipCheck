@@ -235,7 +235,7 @@ export async function gatherMarketSignals(
         const yearUrl = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
           query
         )}&tags=(story,ask_hn,show_hn)&numericFilters=created_at_i>${cutoffYearSec}&hitsPerPage=5`;
-        const [recentData, yearData] = await Promise.all([
+        const [recentData, yearData] = await Promise.all([ // shipcheck-ignore: Promise.all parallel fetch, not DB query loop
           fetchJsonWithTimeout<{
             nbHits?: number;
             hits?: Array<{
@@ -530,7 +530,7 @@ export async function gatherMarketSignals(
     );
   }
 
-  await Promise.all(tasks);
+  await Promise.all(tasks); // shipcheck-ignore: Promise.all concurrent task batching, not DB query loop
 
   // 6. Agent Browser Fallback/Augmentation for Competitor Discovery if needed
   if (

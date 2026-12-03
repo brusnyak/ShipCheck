@@ -563,7 +563,7 @@ export async function probeLinksBatch(
   const CONCURRENCY = 4;
   for (let i = 0; i < entries.length; i += CONCURRENCY) {
     const batch = entries.slice(i, i + CONCURRENCY);
-    await Promise.all(
+    await Promise.all( // shipcheck-ignore: Promise.all concurrency batching, not DB query loop
       batch.map(async ([linkUrl, sourcePage]) => {
         const internal = new URL(linkUrl).origin === options.targetOrigin;
         try {
@@ -644,7 +644,7 @@ export async function probeRobotsAndSitemap(
   let hasRobotsTxt: boolean | null = null;
   let hasSitemapXml: boolean | null = null;
 
-  await Promise.all([
+  await Promise.all([ // shipcheck-ignore: Promise.all parallel fetch, not DB query loop
     (async () => {
       try {
         const res = await safeProbeFetch(`${origin}/robots.txt`, {

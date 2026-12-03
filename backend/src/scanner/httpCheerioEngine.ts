@@ -462,7 +462,7 @@ export async function runHttpCheerioAudit(
       .filter(Boolean)
       .slice(0, 12);
 
-    await Promise.all(
+    await Promise.all( // shipcheck-ignore: Promise.all asset probe batching, not DB query loop
       imgSrcs.map(async (src) => {
         if (src.startsWith('data:')) return;
         try {

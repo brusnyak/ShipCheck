@@ -32,13 +32,13 @@ curl -sS -X POST "${SHIPCHECK_URL:-http://127.0.0.1:3000}/api/mcp" \
 ### Option C: Local & Standalone `npx` CLI (Development, `--live`, Pre-Build Idea Demand, Launch)
 
 ```bash
-npx @brusnyak/shipcheck . --with-native
-npx @brusnyak/shipcheck idea "ai invoice reminder" --days 30
-npx tsx scripts/shipcheck-code.ts . --live --with-native --max-pages 3 --fix-prompt
-npx tsx scripts/shipcheck-code.ts audit business https://your-app.com --stage prelaunch
-npx tsx scripts/shipcheck-code.ts audit automation http://127.0.0.1:3000/api/mcp --allow-local
-npx tsx scripts/shipcheck-code.ts audit launch . --live --biz offer.md --auto . --allow-local
-npx tsx scripts/shipcheck-code.ts eval
+npx lingonberry-check . --with-native
+npx lingonberry-check idea "ai invoice reminder" --days 30
+npx lingonberry-check . --live --with-native --max-pages 3 --fix-prompt
+npx lingonberry-check audit business https://your-app.com --stage prelaunch
+npx lingonberry-check audit automation http://127.0.0.1:3000/api/mcp --allow-local
+npx lingonberry-check audit launch . --live --biz offer.md --auto . --allow-local
+npx lingonberry-check eval
 ```
 
 Exit codes: `0` (ready / allowed needs-work), `1` (blocked), `2` (usage error), `3` (execution error), `4` (unverified / insufficient or stale evidence).

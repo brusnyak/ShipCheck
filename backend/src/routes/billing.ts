@@ -1,3 +1,5 @@
+import { logger } from '../logger';
+
 import { Router, type Request, type Response } from 'express';
 import Stripe from 'stripe';
 import { z } from 'zod';
@@ -184,7 +186,7 @@ export async function handleStripeWebhook(req: Request, res: Response): Promise<
 
     res.json({ received: true });
   } catch (err) {
-    console.error('Stripe webhook handler error:', err);
+    logger.error('Stripe webhook handler error:', { error: String(err) });
     res.status(500).json({ error: 'Failed to process Stripe webhook event.' });
   }
 }
@@ -267,7 +269,7 @@ export function createBillingRouter(): Router {
 
       res.json({ url: session.url, sessionId: session.id });
     } catch (err) {
-      console.error('Stripe checkout session error:', err);
+      logger.error('Stripe checkout session error:', { error: String(err) });
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Unable to start Stripe Checkout session.',
       });
@@ -306,7 +308,7 @@ export function createBillingRouter(): Router {
       });
       res.json({ url: portalSession.url });
     } catch (err) {
-      console.error('Stripe billing portal error:', err);
+      logger.error('Stripe billing portal error:', { error: String(err) });
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Unable to open Stripe Customer Portal.',
       });

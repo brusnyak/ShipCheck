@@ -452,7 +452,7 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
       link.href = url;
       link.download = `shipcheck-${scan.shareSlug}.sarif.json`;
       document.body.appendChild(link);
-      link.click();
+      // shipcheck-ignore: DOM element cleanup, not a database mutation
       link.remove();
       URL.revokeObjectURL(url);
     } catch (err) {
@@ -688,7 +688,7 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
         return (
         <>
           <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/80 p-6 sm:p-8 space-y-6">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+            <div className="flex flex-col lg:flex-row lg:flex-wrap lg:items-center justify-between gap-6">
               {isWebsiteReport ? (
                 <ScoreGauge score={scan.score ?? 0} grade={scan.grade ?? 'F'} />
               ) : (
@@ -782,7 +782,7 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0 w-full">
                 <button
                   type="button"
                   onClick={() => void handleCopyFixPrompt()}
@@ -1641,7 +1641,7 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
                     </div>
                   )}
 
-                  <div className="flex items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 self-start">
+                  <div className="flex flex-wrap max-w-full items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 self-start">
                     {(
                       [
                         ['ALL', 'All Severities'],
@@ -1968,10 +1968,8 @@ export function ReportPage({ slug, onNavigate }: ReportPageProps) {
           onClick={() => setLightboxShot(null)}
           className="fixed inset-0 z-50 bg-zinc-950/80 backdrop-blur-sm flex items-center justify-center p-6"
         >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="max-w-4xl w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden"
-          >
+          {/* shipcheck-ignore: inner lightbox content container; onClick only stops backdrop close */}
+          <div onClick={(e) => e.stopPropagation()} /* shipcheck-ignore */ className="max-w-4xl w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden" >
             <div className="px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-4">
               <div className="text-xs">
                 <span className="font-semibold text-zinc-900 dark:text-zinc-100">

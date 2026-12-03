@@ -332,7 +332,7 @@ async function inspectLiveOfferPage(
   };
 
   const offerOrigin = new URL(snap.url).origin;
-  const [hasRobotsTxt, hasSitemapXml, hasLlmsTxt] = await Promise.all([
+  const [hasRobotsTxt, hasSitemapXml, hasLlmsTxt] = await Promise.all([ // shipcheck-ignore: Promise.all parallel fetch, not DB query loop
     probeOriginFile(offerOrigin, '/robots.txt'),
     probeOriginFile(offerOrigin, '/sitemap.xml'),
     probeOriginFile(offerOrigin, '/llms.txt'),
@@ -417,11 +417,13 @@ export function parseBusinessOfferContent(
     | BusinessSegment
     | undefined;
 
-  const priceMonthlyUsd = pickNum(/price(?:_?monthly(?:_?usd)?)?\s*:\s*\$?([\d,.]+)/i);
-  const cogsMonthlyUsd = pickNum(/cogs(?:_?monthly(?:_?usd)?)?\s*:\s*\$?([\d,.]+)/i);
+  // Margin, LTV:CAC and payback are ratios, so any single currency works.
+  const money = (key: string) => pickNum(new RegExp(`${key}\\s*:\\s*(?:\\$|€|£|EUR|USD|GBP)?\\s*([\\d,.]+)`, 'i'));
+  const priceMonthlyUsd = money('price(?:_?monthly(?:_?(?:usd|eur))?)?');
+  const cogsMonthlyUsd = money('cogs(?:_?monthly(?:_?(?:usd|eur))?)?');
   const grossMarginPct = pickNum(/gross_?margin(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
-  const ltvUsd = pickNum(/ltv(?:_?usd)?\s*:\s*\$?([\d,.]+)/i);
-  const cacUsd = pickNum(/cac(?:_?usd)?\s*:\s*\$?([\d,.]+)/i);
+  const ltvUsd = money('ltv(?:_?(?:usd|eur))?');
+  const cacUsd = money('cac(?:_?(?:usd|eur))?');
   const paybackMonths = pickNum(/payback(?:_?months)?\s*:\s*([\d,.]+)/i);
   const monthlyChurnPct = pickNum(/(?:monthly_?)?churn(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
   const nrrPct = pickNum(/nrr(?:_?pct)?\s*:\s*([\d,.]+)%?/i);
@@ -526,6 +528,12 @@ export async function runBusinessAudit(input: BusinessAuditInput): Promise<Audit
       excerpt: input.offerText.replace(/\s+/g, ' ').slice(0, 200),
       confidence: 'medium',
     });
+  }
+
+  if (input.offerText && !input.economics && !input.demand && !input.acquisition && !input.competitorUrls && !input.competitors) {
+    limitations.push(
+      'No structured inputs found; prose is not scored. Add lines such as "price: 300", "cogs: 60", "cac: 200", "churn: 3%", "paying_customers: 3", "interviews: 8", "channel: cold email", "competitor_urls: https://example.com".'
+    );
   }
 
   // 0. Pre-Build Idea Demand Signal Probe (Live Internet Evidence: HN, GitHub, npm, Reddit, Google, Browser)

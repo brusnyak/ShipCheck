@@ -312,10 +312,10 @@ export function AgentsPage() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2">
             <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-              Local Repo Audit (single command, no npm run)
+              Local Repo Audit (single command, no install)
             </div>
             <pre className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 text-xs font-mono text-zinc-800 dark:text-zinc-200 overflow-x-auto">
-              npx . --with-native
+              npx lingonberry-check . --with-native
             </pre>
           </div>
           <div className="space-y-2">
@@ -323,7 +323,7 @@ export function AgentsPage() {
               Ingest External SARIF + Enforce Release Gate
             </div>
             <pre className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 text-xs font-mono text-zinc-800 dark:text-zinc-200 overflow-x-auto">
-              npx . --ingest tool.sarif &amp;&amp; npx . gate --policy release
+              npx lingonberry-check . --ingest tool.sarif &amp;&amp; npx lingonberry-check gate --policy release
             </pre>
           </div>
           <div className="space-y-2">
@@ -331,7 +331,7 @@ export function AgentsPage() {
               Audit Live Website URL from Terminal
             </div>
             <pre className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 text-xs font-mono text-zinc-800 dark:text-zinc-200 overflow-x-auto">
-              npx . https://your-app.com
+              npx lingonberry-check https://your-app.com
             </pre>
           </div>
           <div className="space-y-2">

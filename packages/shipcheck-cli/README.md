@@ -1,31 +1,53 @@
-# @brusnyak/shipcheck
+# lingonberry-check
 
-Standalone evidence-first CLI for pre-build demand checks, static repo QA, and live Playwright runtime audits — run anywhere via `npx` without installing the ShipCheck web server or database stack.
+Evidence-first launch gate for developers and founders: static repo audit, live browser audit,
+business offer check and demand probe. No server, database or account needed.
 
-## Quick Start (`npx`)
+## Quick start
 
 ```bash
-# 1. Pre-build internet demand + competitor pricing probe (30d + 12m signals)
-npx @brusnyak/shipcheck idea "ai invoice reminder" --days 30
+npx lingonberry-check .                         # static repo audit, never runs repo scripts
+npx lingonberry-check . --fix-prompt            # fix prompt for your coding agent
+npx lingonberry-check . --with-native           # adds your typecheck and tests
+npx lingonberry-check . --live                  # boots your app and audits it in Chromium
+npx lingonberry-check https://your-app.com      # audits a live URL
+npx lingonberry-check audit business offer.md   # checks offer economics and proof
+npx lingonberry-check idea "ai invoice reminder" --days 30
+```
 
-# 2. Static repo security & architecture audit (safe: never executes repo scripts)
-npx @brusnyak/shipcheck .
+Browser checks need Chromium once: `npx playwright install chromium`.
 
-# 3. Copy-ready fix prompt for Claude Code / Cursor / Codex
-npx @brusnyak/shipcheck . --fix-prompt
+## CI gate
 
-# 4. Install a 2s pre-push git hook blocking secret leaks, eval(), & SQLi
-npx @brusnyak/shipcheck hook install
+```bash
+npx lingonberry-check . --with-native --fail-on critical --no-save
+```
 
-# 5. Full repo audit + native typecheck/test suite
-npx @brusnyak/shipcheck . --with-native
+Exit codes: `0` passed, `1` blocked, `2` usage error, `3` execution error, `4` unverified or stale.
 
-# 6. Boot your local app & audit with real Chromium (console, API 5xx, media, Web Vitals)
-npx @brusnyak/shipcheck . --live
+## Business input
 
-# 7. Audit a live URL directly
-npx @brusnyak/shipcheck https://your-app.com
+The business audit scores `key: value` lines, not prose:
 
-# 8. Run the 16-case verification eval suite
-npx @brusnyak/shipcheck eval
+```text
+price: €300
+cogs: €60
+cac: €200
+churn: 3%
+paying_customers: 3
+interviews: 8
+channel: cold email
+competitor_urls: https://example.com
+```
+
+## Verdicts
+
+`READY`, `NEEDS WORK`, `BLOCKED` or `UNVERIFIED`. A good score never hides a blocker, and a check
+that did not run is never reported as passed. Static rules are heuristics, not a full SAST tool.
+
+## Git hook
+
+```bash
+npm install -D lingonberry-check
+npx lingonberry-check hook install
 ```

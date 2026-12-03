@@ -9,4 +9,8 @@ coverage/
 .vercel
 backend/data/*.db-wal
 backend/data/*.db-shm
+backend/data/*.db
+output/playwright/
+test-results/
+packages/shipcheck-cli/dist/
 .shipcheck/
